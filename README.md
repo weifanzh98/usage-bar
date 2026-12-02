@@ -4,8 +4,8 @@
 
 A [Claude Code](https://claude.com/claude-code) mod that keeps your usage in view while you work:
 
-- **A one-line band above the prompt** — every rate-limit window of your account (5-hour, weekly, and per-model weekly such as *Weekly · Fable*) with a meter, percentage and reset countdown, plus the estimated cost of the current conversation.
-- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown.
+- **A one-line band above the prompt** — the 5-hour and weekly rate-limit windows of your account with a meter, percentage and reset countdown, plus the estimated cost of the current conversation.
+- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown, plus how far through each weekly window you are (including per-model windows such as *Weekly · Fable*) and where you will end up at the current pace.
 
 Everything is computed locally from the transcripts Claude Code already writes. Nothing leaves your machine except one request to Anthropic's own usage endpoint (see [Privacy](#privacy)).
 
@@ -14,12 +14,12 @@ Everything is computed locally from the transcripts Claude Code already writes. 
 ### Band above the prompt
 
 ```
-5 小时 ━━━━━━━━ 12% ↻ 2h05m    本周 ━━━━━━━━ 27% ↻ 6d1h    本周·Fable ━━━━━━━━ 53% ↻ 6d1h    本对话 ≈$4.20 · 输出 85k    今日 ≈$31.50
+5 小时 ━━━━━━━━ 12% ↻ 2h05m    本周 ━━━━━━━━ 27% ↻ 6d1h    本对话 ≈$4.20 · 输出 85k    今日 ≈$31.50
 ```
 
 | Item | Meaning |
 | --- | --- |
-| `5 小时` / `本周` / `本周·<model>` | 5-hour window, weekly window (all models), per-model weekly window. Green below 50 %, yellow from 50 %, red from 80 %. `↻` is the time until reset. |
+| `5 小时` / `本周` | 5-hour window and weekly window (all models). Per-model windows are in the pane. Green below 50 %, yellow from 50 %, red from 80 %. `↻` is the time until reset. |
 | `本对话` | Estimated cost of this conversation (bold; yellow from $5, red from $20) and its output tokens. |
 | `今日` | Estimated cost of all conversations today (dimmed, for reference). |
 
@@ -30,6 +30,7 @@ Everything is computed locally from the transcripts Claude Code already writes. 
 Open or close it with `/usage-all` (`/usage-all mini` opens a small widget instead). The toggle applies to every open conversation.
 
 - Tiles for **today** and **last 7 days**.
+- **This week's pace** — for each weekly window (all models and per-model): percentage used against the share of the week already elapsed, on a bar with a marker at the even-pace point. Green while on pace, yellow when more than 10 points ahead, red when the current pace would use it up before the reset. From the second day on it also shows a projection, e.g. `按此速度，重置时约 63%` (≈ 63 % at reset) or `按此速度 21h00m 后用满` (used up in 21 h).
 - Range tabs: today / 7 days / 30 days / all; sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
 - Each row is one conversation; expand it to see its **whole total**, folder, last activity, input / output / cache-read tokens, and a share bar by *model · effort*, including **background requests** (see below).
 - Side chats (`/btw`) are folded into the conversation they came from.
