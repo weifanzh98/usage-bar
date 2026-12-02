@@ -1304,6 +1304,44 @@ async function noteLimits($: EngineInterface, list: unknown) {
 
 // ───────── 画图用的小零件 ─────────
 // 细线进度条：前 filled 格着色，其余变暗
+// 按模型（或按用途）的窗口（seven_day_Fable 之类）不放进输入框那一行，在面板的「本周期进度」里看
+const isScoped = (kind: string) => kind.startsWith('seven_day_') || kind.startsWith('five_hour_')
+const WEEK = 7 * DAY
+
+/**
+ * 一个每周窗口走到哪了：已用多少、时间过了多少、按现在的速度到重置时会到多少。
+ * 窗口开头那一天数据太少，不做预测（pace 为 null）
+ */
+const paceOf = (l: Limit, now: number) => {
+  const resets = l.resetsAt ? Date.parse(l.resetsAt) : NaN
+  // 没报重置时间（窗口还没开始走）：只有已用多少，没有时间进度
+  if (!l.resetsAt) return { used: Math.max(0, l.percentUsed), elapsed: -1, projected: null as number | null, fullAt: 0 }
+  if (!(resets > now)) return null
+  const start = resets - WEEK
+  const elapsed = Math.min(1, Math.max(0, (now - start) / WEEK))
+  const used = Math.max(0, l.percentUsed)
+  if (elapsed < 1 / 7 || used <= 0) return { used, elapsed, projected: null as number | null, fullAt: 0 }
+  const projected = used / elapsed
+  // 按这个速度什么时候用满
+  const fullAt = projected >= 100 ? start + ((now - start) * 100) / used : 0
+  return { used, elapsed, projected, fullAt }
+}
+// 已用比时间进度快多少算“偏快”：快出 10 个百分点以上变黄；预测会用满变红
+const paceColor = (used: number, elapsed: number, projected: number | null) =>
+  projected !== null && projected >= 100 ? 'error' : used > elapsed * 100 + 10 ? 'warning' : 'success'
+
+// 带时间刻度的进度条：已用的部分着色，时间走到的那一格画一道竖线
+const paceMeter = (Text: any, used: number, elapsed: number, color: string, cells: number) => {
+  const filled = Math.max(used >= 1 ? 1 : 0, Math.min(cells, Math.round((used / 100) * cells)))
+  const mark = Math.min(cells - 1, Math.max(0, Math.round(elapsed * cells) - 1))
+  const parts: any[] = []
+  for (let i = 0; i < cells; i++) {
+    if (i === mark) parts.push(<Text key={`m${i}`} color="claude">┃</Text>)
+    else parts.push(<Text key={`c${i}`} color={i < filled ? color : undefined} dimColor={i >= filled}>━</Text>)
+  }
+  return <Text mono>{parts}</Text>
+}
+
 const lineMeter = (Text: any, percent: number, color: string, cells: number) => {
   const p = Number.isFinite(percent) ? percent : 0
   const filled = Math.max(p >= 1 ? 1 : 0, Math.min(cells, Math.round((p / 100) * cells)))
@@ -1576,7 +1614,7 @@ export const register: Register = on => {
     if (e.props.hasSurvey) return next(e)
     const { Box, Text } = $.ui.resolve(e)
 
-    const limits = await read($, limitsA)
+    const limits = (await read($, limitsA)).filter(l => !isScoped(l.kind))
     const counted = await read($, tokensA)
     const liveUsd = await read($, costA)
     const self = (await read($, rowsA)).find(r => r.isSelf)
@@ -1666,6 +1704,9 @@ export const register: Register = on => {
     const view = await read($, viewA)
     const now = (await read($, nowA)) || (await $.clock.now())
     const isTerminal = e.surface === 'terminal'
+    const weekly = (await read($, limitsA))
+      .filter(l => l.kind === 'seven_day' || l.kind.startsWith('seven_day_'))
+      .map(l => ({ l, pace: paceOf(l, now) }))
     // 按钮按下时才算：change 拿到的是当下的视图，不是这一帧画出来时的那份，
     // 所以连按两下“其余”会多出两页，而不是一页
     const applyView = async (change: (v: View) => Partial<View>) => {
@@ -1776,6 +1817,39 @@ export const register: Register = on => {
           {statTile(Box, Text, 'today', '今日', sum.usd.today, rows.filter(r => r.usd.today >= 0.005).length)}
           {statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
         </Box>
+
+        {/* 本周期进度：每个每周窗口已用多少、时间过了多少，按现在的速度到重置时大约会到多少 */}
+        {weekly.length > 0 ? (
+          <Box key="pace" flexDirection="column">
+            {weekly.map(({ l, pace }) => (
+              <Box key={`pace-${l.kind}`} flexDirection="column">
+                <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text dimColor>{limitLabel(l.kind)}</Text>
+                  {pace ? (
+                    <Text tabular>
+                      <Text weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
+                        {fmtPct(pace.used)}%
+                      </Text>
+                      {pace.elapsed >= 0 ? <Text dimColor> / 时间 {Math.round(pace.elapsed * 100)}%</Text> : null}
+                    </Text>
+                  ) : (
+                    <Text dimColor>已重置</Text>
+                  )}
+                </Box>
+                {pace && pace.elapsed >= 0
+                  ? paceMeter(Text, pace.used, pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected), cells + 4)
+                  : null}
+                {pace && pace.projected !== null ? (
+                  <Text dimColor size="footnote">
+                    {pace.fullAt > 0
+                      ? `按此速度 ${fmtLeft(new Date(pace.fullAt).toISOString(), now)} 后用满（重置还要 ${fmtLeft(l.resetsAt, now)}）`
+                      : `按此速度，重置时约 ${Math.round(pace.projected)}%`}
+                  </Text>
+                ) : null}
+              </Box>
+            ))}
+          </Box>
+        ) : null}
 
         {/* 控制区用无边框的文字按钮，四个范围能排在窄面板的一行里 */}
         <Box flexDirection="column">

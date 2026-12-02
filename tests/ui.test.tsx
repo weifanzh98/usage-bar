@@ -6,6 +6,14 @@ import { BAND, PANE, amount, asst, line, start, title, world } from './kit'
 const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 const SELF = 'aaaaaaaa-0000-0000-0000-000000000001'
 const HOUR = 3600_000
+
+/** 面板里「本周期进度」那一节画出来的文字（每个窗口一段，连在一起） */
+const paceText = async ($: any) => {
+  const ui = await $.ui.mount(PANE)
+  const box = await ui.find({ key: 'pace' })
+  await ui.unmount()
+  return (box?.text ?? '') as string
+}
 const sid = (i: number) => `dddddddd-0000-0000-0000-${String(i).padStart(12, '0')}`
 
 /** 画一次面板，把看到的东西取出来 */
@@ -181,8 +189,9 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   const text = all[0]?.text as string
   expect(text).toContain('5 小时 ━━━━━━━━ <1%')
   expect(text).toContain('本周 ━━━━━━━━ 82% ↻ 1d2h')
-  // 已经过了重置时间的窗口不再显示旧百分比
-  expect(text).toContain('本周·Fable ━━━━━━━━ 已重置')
+  // 按模型的窗口不放在这一行，在面板的本周期进度里；已经过了重置时间的不再显示旧百分比
+  expect(text).not.toContain('Fable')
+  expect(await paceText($)).toContain('本周·Fable已重置')
   expect(text).toContain('本对话 ≈$1.50 · 输出 50k')
   expect(text).toContain('今日 ≈$3.50')
   // 本对话的总费用是强调的（加粗、按金额上色）；今日合计只是顺带一提（暗色、不加粗、不上色）
@@ -511,9 +520,12 @@ test('按模型的每周限额：用引擎代持的凭证问账号用量接口�
   await band.unmount()
   expect(text).toContain('5 小时 ━━━━━━━━ 12%')
   expect(text).toContain('本周 ━━━━━━━━ 27%')
-  expect(text).toContain('本周·Opus ━━━━━━━━ 53%')
-  expect(text).toContain('本周·Fable ━━━━━━━━ 61%')
-  expect(text).not.toContain('mystery')
+  // 按模型的窗口在面板里
+  expect(text).not.toContain('Fable')
+  const pace = await paceText($)
+  expect(pace).toContain('本周·Opus53%')
+  expect(pace).toContain('本周·Fable61%')
+  expect(text + pace).not.toContain('mystery')
   expect(text).not.toContain('extra')
   // 只发给 Anthropic 自己的域名，带的是引擎给的凭证句柄
   expect(w.fetches).toEqual([
@@ -529,4 +541,44 @@ test('按模型的每周限额：用引擎代持的凭证问账号用量接口�
   await w.clock.advance(170_000)
   expect(w.fetches.length).toBe(2)
   expect(w.logs).toEqual([])
+})
+
+test('面板里的本周期进度：已用对比时间过了多少；满一天才预测，按此速度到重置约多少、或者多久后用满', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  const at = (h: number) => new Date(NOW + h * HOUR).toISOString()
+  w.state.rateLimits = [
+    // 窗口过了一半（还剩 84 小时）：用了 30%，按此速度到重置约 60%，比时间进度慢，绿
+    { kind: 'seven_day', percentUsed: 30, resetsAt: at(84) },
+    // 同样过了一半却用了 80%：按此速度再过 21 小时（共 84 × 100/80 = 105 小时）用满，红
+    { kind: 'seven_day_fable', percentUsed: 80, resetsAt: at(84) },
+    // 刚开始 2 小时：只比进度，不预测
+    { kind: 'seven_day_opus', percentUsed: 5, resetsAt: at(166) },
+  ]
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const block = async (kind: string) => {
+    const b = await ui.find({ key: `pace-${kind}` })
+    return { text: b?.text as string, node: b }
+  }
+  const all = await block('seven_day')
+  const fable = await block('seven_day_fable')
+  const opus = await block('seven_day_opus')
+  const nodes = await ui.findAll({})
+  await ui.unmount()
+  expect(all.text).toContain('本周30% / 时间 50%')
+  expect(all.text).toContain('按此速度，重置时约 60%')
+  expect(fable.text).toContain('本周·Fable80% / 时间 50%')
+  expect(fable.text).toContain('按此速度 21h00m 后用满（重置还要 3d12h）')
+  expect(opus.text).toContain('本周·Opus5% / 时间 1%')
+  expect(opus.text).not.toContain('按此速度')
+  const tint = (t: string) => (nodes.find((a: any) => a.type === 'Text' && a.text === t) as any)?.props.color
+  expect([tint('30%'), tint('80%'), tint('5%')]).toEqual(['success', 'error', 'success'])
+  // 输入框那一行只有 5 小时和本周
+  const band = await $.ui.mount(BAND)
+  const text = (await band.findAll({}))[0]?.text as string
+  await band.unmount()
+  expect(text).toContain('本周 ━━━━━━━━ 30%')
+  expect(text).not.toContain('Fable')
+  expect(text).not.toContain('Opus')
 })

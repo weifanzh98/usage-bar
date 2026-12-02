@@ -52,6 +52,14 @@ const press = async ($: any, ...keys: string[]) => {
   await ui.unmount()
 }
 /** 输入框上方那一行的文字 */
+
+/** 面板里「本周期进度」那一节画出来的文字（每个窗口一段，连在一起） */
+const paceText = async ($: any) => {
+  const ui = await $.ui.mount(PANE)
+  const box = await ui.find({ key: 'pace' })
+  await ui.unmount()
+  return (box?.text ?? '') as string
+}
 const bandText = async ($: any) => ((await draw($, BAND))[0]?.text ?? '') as string
 
 /** 26 个对话：本对话 $0.10 + 25 个别的（第 i 个 $i、i 分钟前），前 15 个在甲项目，后 10 个在乙项目 */
@@ -148,7 +156,7 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await w.clock.advance(5_000)
   let text = await bandText($)
   expect(text).toContain('5 小时 ━━━━━━━━ 0%')
-  expect(text).toContain('本周·Opus ━━━━━━━━ 0%')
+  expect(await paceText($)).toBe('本周·Opus0%')
   expect(text).not.toContain('已重置')
 
   // 窗口真的开始走了：接口带回新一轮的重置时间（3 分钟问一次）
@@ -157,7 +165,7 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await w.clock.advance(240_000)
   text = await bandText($)
   expect(text).toContain('5 小时 ━━━━━━━━ 2% ↻')
-  expect(text).toContain('本周·Opus ━━━━━━━━ 1% ↻')
+  expect(await paceText($)).toContain('本周·Opus1% / 时间 0%')
   expect((w.store.get('limits') as any).list).toEqual([
     { kind: 'five_hour', percentUsed: 2, resetsAt: next[0] },
     { kind: 'seven_day_opus', percentUsed: 1, resetsAt: next[1] },
@@ -428,7 +436,7 @@ test('999,500 个 token 起写成 1.0M：那一行和详情里都不会出现“
  */
 const tints = async ($: any, on: On, percents: number[], outputs: number[]) => {
   const w = world(on, { now: NOW, self: SELF })
-  const kinds = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet']
+  const kinds = ['five_hour', 'seven_day', 'other_a', 'other_b']
   w.state.rateLimits = percents.map((percentUsed, i) => ({ kind: kinds[i]!, percentUsed, resetsAt: iso(NOW + 3 * HOUR) }))
   outputs.forEach((output, i) => {
     const id = i === outputs.length - 1 ? SELF : sid(i)
