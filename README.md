@@ -1,32 +1,98 @@
 # usage-bar
 
-Claude Code 的一个 mod：在输入框上方显示账号限额用量和本对话花费，并提供一个按对话统计用量的面板。
+**English** · [简体中文](README.zh-CN.md)
 
-## 显示什么
+A [Claude Code](https://claude.com/claude-code) mod that keeps your usage in view while you work:
 
-- **输入框上方那一行**：引擎报告的每个限额窗口（已用百分比、重置倒计时，低于 50% 绿、50%–80% 黄、80% 以上红）、本对话的估算费用和输出 token、今天所有对话的估算费用合计。
-- **`/usage-all` 面板**：今日和近 7 天合计；按「今日 / 7 天 / 30 天 / 全部」筛选；按费用或最近排序；可按文件夹分组；每个对话点开能看 token 明细和各「模型 · effort」的费用份额。`/usage-all mini` 是小组件形式。面板开关和这几项设置对所有对话生效。
+- **A one-line band above the prompt** — every rate-limit window of your account (5-hour, weekly, and per-model weekly such as *Weekly · Fable*) with a meter, percentage and reset countdown, plus the estimated cost of the current conversation.
+- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown.
 
-## 数字怎么来的
+Everything is computed locally from the transcripts Claude Code already writes. Nothing leaves your machine except one request to Anthropic's own usage endpoint (see [Privacy](#privacy)).
 
-- 读本机 `~/.claude/projects/` 下每个对话的记录文件（含子代理和工作流子代理的记录），每条 API 回复只算一次，记到发起它的对话和它所在的本地日期。
-- 费用按 API 标价估算（见 `hooks/register.tsx` 开头的价格表），不是账单；订阅套餐内的用量本来也不按美元计费。
-- 「后台请求」是引擎自己的总账里有、对话记录里没有的部分（例如自动模式的安全检查）。引擎每次正常退出时写下一笔总账，每笔只和它那一段时间里列出的用量比，多出来的才算。几种情况都往少里算、不往多里算：
-  - 别的对话的这一部分要等它退出时才结算，正在跑的只有本对话用实时数字；
-  - 进程被强杀的那一段没有总账，它的后台部分算 0，还会把下一段的后台部分抵掉一些；
-  - 旁支提问（分叉）接着父对话的账本记，父对话已经记到的部分不算在旁支头上。
-- 限额百分比是账号的真实数字：引擎报「全部模型」的窗口，按模型的每周窗口来自 app 用量页用的同一个 Anthropic 接口（用引擎代持的登录凭证，mod 看不到凭证本身；所有对话合起来最多每 3 分钟问一次）。哪个对话拿到新读数就共享给所有对话。
-- 统计不到的：Chat 标签页和云端的对话；90 天以上没动过的对话。
+## What it shows
 
-## 文件
+### Band above the prompt
 
-- `hooks/register.tsx`：全部逻辑。开头的「可调参数」可以改阈值、每页条数、保留天数。
-- `types/index.d.ts`：状态的类型契约。
-- `tests/`：自动测试，每条对应一个曾经出过或可能出的问题；`kit.ts` 是测试用的假世界（内存里的记录目录、存档和引擎应答）。
+```
+5 小时 ━━━━━━━━ 12% ↻ 2h05m    本周 ━━━━━━━━ 27% ↻ 6d1h    本周·Fable ━━━━━━━━ 53% ↻ 6d1h    本对话 ≈$4.20 · 输出 85k    今日 ≈$31.50
+```
 
-## 改完以后怎么检查
+| Item | Meaning |
+| --- | --- |
+| `5 小时` / `本周` / `本周·<model>` | 5-hour window, weekly window (all models), per-model weekly window. Green below 50 %, yellow from 50 %, red from 80 %. `↻` is the time until reset. |
+| `本对话` | Estimated cost of this conversation (bold; yellow from $5, red from $20) and its output tokens. |
+| `今日` | Estimated cost of all conversations today (dimmed, for reference). |
 
-`claude.exe` 不在 PATH 里，用完整路径（桌面版的引擎在 `%LOCALAPPDATA%\Claude-Data\<安装目录>\claude-code\<版本>\<哈希>\claude.exe`，版本目录会随 app 升级变化）：
+> The UI text is in Chinese. The thresholds, page size and retention period are constants at the top of `hooks/register.tsx`.
+
+### Conversation usage pane
+
+Open or close it with `/usage-all` (`/usage-all mini` opens a small widget instead). The toggle applies to every open conversation.
+
+- Tiles for **today** and **last 7 days**.
+- Range tabs: today / 7 days / 30 days / all; sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
+- Each row is one conversation; expand it to see its **whole total**, folder, last activity, input / output / cache-read tokens, and a share bar by *model · effort*, including **background requests** (see below).
+- Side chats (`/btw`) are folded into the conversation they came from.
+- Laid out for the narrowest pane width (about 30 columns).
+
+## Install
+
+Requirements: a Claude Code version that supports mods (hooks modules); developed and tested on engine 2.1.330–2.1.334, on Windows 11 with the desktop app.
+
+1. Get the code:
+
+   ```sh
+   git clone https://github.com/weifanzh98/usage-bar.git
+   ```
+
+2. Load it.
+
+   - **Every session, including the desktop app** — add the folder to `~/.claude/settings.json` (on Windows `C:\Users\<you>\.claude\settings.json`):
+
+     ```json
+     {
+       "env": {
+         "CLAUDE_CODE_PLUGIN_DIRS": "C:/path/to/usage-bar",
+         "CLAUDE_CODE_PLUGIN_DIR_WATCH": "1"
+       }
+     }
+     ```
+
+     `CLAUDE_CODE_PLUGIN_DIR_WATCH` is optional: it reloads the mod in every session when a file in the folder changes. Restart open sessions once after adding this.
+
+   - **One terminal session** — `claude --plugin-dir /path/to/usage-bar`.
+
+3. Send any message. The band appears above the prompt after the first response; type `/usage-all` to open the pane.
+
+To uninstall, remove the folder from the setting and restart.
+
+## How the numbers are made
+
+- **Listed usage.** Every API response recorded in `~/.claude/projects/` — main transcripts, subagents and workflow agents — is counted once, for the conversation that made it, on the local calendar day it happened.
+- **Cost is an estimate** at API list prices (table at the top of `hooks/register.tsx`; Opus 5.5, Fable 5.2 and Haiku 5.5 were checked to the cent against the engine's own ledger). It is not a bill: usage on a subscription plan is not charged in dollars.
+- **Background requests** are what the engine's own cost ledger contains but the transcript does not (for example auto-mode safety checks). The engine writes a ledger entry each time it exits cleanly; each entry is compared only with the usage listed in its own time span, and the difference is shown as `后台请求`. When in doubt the mod under-counts rather than over-counts:
+  - other conversations are settled only when they exit; only the current conversation uses the live figure;
+  - a span whose process was killed has no ledger entry, so its background share counts as 0;
+  - a side chat continues its parent's ledger, and the parent's part is not charged to it.
+- **Rate-limit percentages** are your account's real figures. The engine reports the all-models windows; per-model weekly windows come from the same Anthropic endpoint the app's usage page uses. A newer reading in any conversation is shared with all of them.
+- **Not counted:** the Chat tab, cloud sessions, and conversations untouched for more than 90 days.
+
+## Privacy
+
+- Transcripts are read for usage metadata only (model, token counts, timestamps, titles); the mod never reads message text beyond the first prompt, which it uses as a fallback title.
+- Per-conversation summaries are kept in the mod's own store file in `~/.claude/plugins/store/`.
+- The only network request is `GET https://api.anthropic.com/api/oauth/usage`, made through the engine's credential handle: the mod never sees your token, and the engine only sends it to Anthropic's domain. All sessions together make at most one request every 3 minutes.
+
+## Development
+
+```
+hooks/register.tsx   the whole mod
+types/index.d.ts     state contract
+tests/               tests for the engine's test kit (kit.ts is the fake world)
+tools/               local checks against your real transcripts (Python 3)
+```
+
+The engine binary is not on `PATH` in the desktop app. On Windows (PowerShell, from the repository folder):
 
 ```powershell
 & (Get-ChildItem "$env:LOCALAPPDATA\Claude-Data\*\claude-code\*\*\claude.exe" | Select-Object -Last 1) plugin validate .
@@ -36,13 +102,15 @@ Claude Code 的一个 mod：在输入框上方显示账号限额用量和本对�
 & (Get-ChildItem "$env:LOCALAPPDATA\Claude-Data\*\claude-code\*\*\claude.exe" | Select-Object -Last 1) plugin test .
 ```
 
-第一条做加载规则和类型检查，第二条跑 `tests/` 里的全部测试。文件保存后各个对话会自动重新加载，不用重启。
+`validate` checks the load rules and types; `test` runs everything in `tests/`. With the CLI on `PATH`, use `claude plugin validate .` and `claude plugin test .`.
 
-正因为一保存就生效，改动不要直接在这个文件夹里一点一点做：复制一份到别处改，校验和测试都过了再整份拷回来。
+With `CLAUDE_CODE_PLUGIN_DIR_WATCH` on, every save reloads the mod in all sessions, so edit a copy and copy it back once validation and tests pass.
 
-## 用真实数据核对
+Checks against real data (both read usage numbers only):
 
-`tools/` 里有两个 Python 脚本，都只读记录里的用量数字，不读对话内容：
+- `python tools/reconcile_live.py` — compares the summaries the running mod has stored with an independent recomputation from the transcripts (per conversation, day and *model · effort*, subagent usage, ledger entries).
+- `python tools/make_real_fixture.py <copy>/tests` — turns your real transcripts into a content-free fixture plus a test, so `plugin test` on the copy also checks background requests. Do not commit the two generated files (they are in `.gitignore`).
 
-- `reconcile_live.py`：拿正在运行的 mod 存下的摘要，和直接从记录文件独立算出来的结果逐项比（每个对话、每天、每个「模型 · effort」，子代理用量，每笔总账）。改完换上以后跑一次。
-- `make_real_fixture.py <副本的 tests 目录>`：把本机真实记录的用量骨架做成测试数据，连同一条对应的测试写进副本的 `tests/`，再对副本跑 `plugin test`，连「后台请求」一起核对。生成的两个文件只用于本机核对，不要放回这个文件夹。
+## License
+
+[MIT](LICENSE)
