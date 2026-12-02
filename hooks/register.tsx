@@ -1,0 +1,1935 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Amounts, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
+
+// ───────── 可调参数 ─────────
+const LIMIT_WARN = 50 // 限额用量 ≥50% 变黄
+const LIMIT_HIGH = 80 // ≥80% 变红
+const COST_WARN = 5 // 估算费用 ≥$5 变黄
+const COST_HIGH = 20 // ≥$20 变红
+const RETAIN_DAYS = 90 // 对话摘要保留多少天（含已删除的对话）
+const ROWS_MAX = 300 // 面板最多列出最近多少个对话；更早的只计入合计
+const SCAN_FILES = 60 // 每轮扫描最多读多少个有变化的记录文件
+const SCAN_BYTES = 48 * 1024 * 1024 // 每轮扫描最多读多少字节
+const PAGE = 10 // 列表每次显示多少个
+const WEB_SEARCH_USD = 0.01 // 每次联网搜索的标价（和引擎账本核对过）
+
+// API 标价，美元 / 百万 token：[模型名包含, 输入, 输出, 缓存读取]。靠前的优先匹配。
+// 缓存写入按输入价的 1.25 倍（5 分钟）或 2 倍（1 小时）计，fast 模式整体 2 倍。
+// Opus 5.5、Fable 5.2、Haiku 5.5 三行已和引擎自己的账本逐项核对过，分毫不差。
+const PRICES: [string, number, number, number][] = [
+  ['fable-5-2', 8, 40, 0.2],
+  ['mythos-5-2', 8, 40, 0.2],
+  ['fable-5', 10, 50, 1],
+  ['mythos', 10, 50, 1],
+  ['opus-5-5', 4, 20, 0.2],
+  ['opus-4-1', 15, 75, 1.5],
+  ['opus-4-0', 15, 75, 1.5],
+  ['opus-4-2025', 15, 75, 1.5],
+  ['opus', 5, 25, 0.5],
+  ['sonnet-5-5', 2, 10, 0.1],
+  ['sonnet-5', 2, 10, 0.2],
+  ['sonnet', 3, 15, 0.3],
+  ['haiku-5-5', 0.1, 0.5, 0.01],
+  ['haiku-4-5', 1, 5, 0.1],
+  ['haiku', 0.8, 4, 0.08],
+]
+const DEFAULT_PRICE: [string, number, number, number] = ['opus-5-5', 4, 20, 0.2]
+const priceOf = (model: string) => PRICES.find(p => model.includes(p[0])) ?? DEFAULT_PRICE
+
+// ───────── 状态 ─────────
+const PANE = 'usage-all'
+const BG = '后台请求'
+const DAY = 86400000
+const ACTIVE_MS = 36 * 3600 * 1000 // 这段时间内动过的对话才去翻它的子代理目录
+const STORE_BUDGET = 3_000_000 // 摘要存盘的字符数上限，留在引擎 4 MiB 限制以内
+const zero = (): Amounts => ({ today: 0, week: 0, month: 0, all: 0 })
+
+const limitsA = atom({ plugin: 'usage-bar', key: 'limits' } as const, [] as Limit[])
+const tokensA = atom({ plugin: 'usage-bar', key: 'tokens' } as const, { input: 0, output: 0 } as Tokens)
+const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as number | null)
+const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
+// 字段变了就换 shape 标签，旧版本存下的值会被丢弃
+const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-5' })
+const summaryA = atom(
+  { plugin: 'usage-bar', key: 'summary' } as const,
+  { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0 } as Summary,
+  { shape: 'summary-6' },
+)
+const viewA = atom(
+  { plugin: 'usage-bar', key: 'view' } as const,
+  { range: 'today', sort: 'cost', isGrouped: false, folder: null, expanded: 'self', limit: PAGE } as View,
+  { shape: 'view-1' },
+)
+
+// ───────── 格式化 ─────────
+// 颜色按显示出来的那个数定：写着 50% 就该是黄的，写着 $5.00 也一样（原始值可能是 49.6、4.996）
+const limitColor = (raw: number) => {
+  const p = Math.round(raw)
+  return p >= LIMIT_HIGH ? 'error' : p >= LIMIT_WARN ? 'warning' : 'success'
+}
+const costColor = (raw: number) => {
+  const usd = Math.round(raw * 100) / 100
+  return usd >= COST_HIGH ? 'error' : usd >= COST_WARN ? 'warning' : 'success'
+}
+const SEGMENTS = ['claude', 'suggestion', 'planMode', 'autoAccept', 'ide']
+const segColor = (label: string, i: number) => (label === BG ? 'inactive' : SEGMENTS[i % SEGMENTS.length]!)
+const RANGE_KEYS = ['today', 'week', 'month', 'all'] as const
+const RANGES: [Range, string][] = [
+  ['today', '今日'],
+  ['week', '7 天'],
+  ['month', '30 天'],
+  ['all', '全部'],
+]
+
+// 999,500 起就进位成 1.0M，不会出现 “1000k”
+const fmtTok = (n: number) =>
+  n >= 999_500 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${Math.round(n)}`
+// 金额：两位小数，上千加千分位
+const fmtUsd = (usd: number) => {
+  const [whole = '0', cents = '00'] = (Number.isFinite(usd) ? usd : 0).toFixed(2).split('.')
+  let grouped = ''
+  for (let i = 0; i < whole.length; i++) {
+    if (i > 0 && (whole.length - i) % 3 === 0 && whole[i - 1] !== '-') grouped += ','
+    grouped += whole[i]
+  }
+  return `$${grouped}.${cents}`
+}
+const fmtPct = (p: number) => (p > 0 && p < 1 ? '<1' : `${Math.round(p)}`)
+
+const fmtLeft = (resetsAt: string | undefined, now: number) => {
+  if (!resetsAt) return ''
+  const ms = Date.parse(resetsAt) - now
+  if (!(ms > 0)) return '0m'
+  const m = Math.floor(ms / 60000)
+  const d = Math.floor(m / 1440)
+  const h = Math.floor((m % 1440) / 60)
+  const mm = m % 60
+  return d > 0 ? `${d}d${h}h` : h > 0 ? `${h}h${String(mm).padStart(2, '0')}m` : `${mm}m`
+}
+
+const fmtAgo = (ms: number) => {
+  const m = Math.floor(ms / 60000)
+  if (m < 1) return '刚刚'
+  if (m < 60) return `${m} 分钟前`
+  if (m < 1440) return `${Math.floor(m / 60)} 小时前`
+  return `${Math.floor(m / 1440)} 天前`
+}
+
+// 本地日期，YYYY-MM-DD，可以直接按字符串比较先后
+const dayKey = (ts: number) => {
+  const d = new Date(ts)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+// 往前数 days 个日历日的那一天（按日历算，夏令时换时那天也不会错位）
+const dayBefore = (now: number, days: number) => {
+  const d = new Date(now)
+  d.setDate(d.getDate() - days)
+  return dayKey(d.getTime())
+}
+
+// 按模型（或按用途）的窗口叫什么：认得的给个名字，认不出的把首字母大写直接用
+const WINDOW_NAMES: Record<string, string> = { opus: 'Opus', sonnet: 'Sonnet', oauth_apps: '第三方应用' }
+const windowName = (suffix: string) =>
+  (Object.hasOwn(WINDOW_NAMES, suffix) ? WINDOW_NAMES[suffix] : undefined) ??
+  suffix.charAt(0).toUpperCase() + suffix.slice(1).replace(/_/g, ' ')
+
+// 引擎报了几个限额窗口就显示几个；认不出的种类直接显示它的名字
+const limitLabel = (kind: string) =>
+  kind === 'five_hour'
+    ? '5 小时'
+    : kind === 'seven_day'
+      ? '本周'
+      : kind.startsWith('seven_day_')
+        ? `本周·${windowName(kind.slice(10))}`
+        : kind.startsWith('five_hour_')
+          ? `5 小时·${windowName(kind.slice(10))}`
+          : kind
+
+// claude-fable-5-2 → Fable 5.2
+const modelName = (id: string) => {
+  const p = id.slice(0, 48).replace(/^claude-/, '').replace(/-\d{8}$/, '').split('-')
+  const head = p[0] ?? id
+  return [head.charAt(0).toUpperCase() + head.slice(1), p.slice(1).join('.')].filter(Boolean).join(' ')
+}
+
+// 对话所在文件夹的名字；没选文件夹的对话在 app 自建的临时目录里
+const folderOf = (cwd: string) => {
+  if (!cwd) return '未知'
+  if (cwd.includes('scratch-workspaces')) return '无文件夹'
+  const p = cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/')
+  return p[p.length - 1] || cwd
+}
+
+// 对话记录里来的文字（标题、文件夹、模型名）要画到界面上：引擎遇到控制字符会拒画整个面板，
+// 所以进来时就把控制字符换成空格。按固定长度截断时可能把一个表情截成两半，剩下的那半个也在这里丢掉
+const clean = (s: string) => {
+  let out = ''
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0
+    if (cp >= 0xd800 && cp <= 0xdfff) continue
+    out += cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) ? ' ' : ch
+  }
+  return out
+}
+
+// 文字宽度，以“格”计（一格 = 一个等宽字符）。
+// 终端里中日韩字符占 2 格、其余 1 格。桌面端用比例字体，按截图量出来的：
+// 汉字约 1.85 格，其余字符平均约 0.95 格，省略号约 1.2 格；金额是半粗的数字，每个字符约 1.1 格。
+const charWidth = (ch: string, isTerminal: boolean) => {
+  const cp = ch.codePointAt(0) ?? 0
+  // 中日韩和表情，加上基本平面里几段画成宽字符的符号（✅ ⭐ ⚠ 之类）
+  const isWide = cp > 0x2e7f || (cp >= 0x2600 && cp <= 0x27bf) || (cp >= 0x2b00 && cp <= 0x2bff)
+  if (isTerminal) return isWide ? 2 : 1
+  return isWide ? 1.85 : ch === '…' ? 1.2 : 0.95
+}
+const amountWidth = (s: string, isTerminal: boolean) => [...s].length * (isTerminal ? 1 : 1.1)
+const widthOf = (s: string, isTerminal: boolean) => {
+  let w = 0
+  for (const ch of s) w += charWidth(ch, isTerminal)
+  return w
+}
+// 按宽度截断，超出的部分换成省略号
+const clip = (text: string, width: number, isTerminal: boolean) => {
+  // 别的版本写进存档的摘要也可能带着控制字符：画之前再过一遍
+  const s = clean(text)
+  if (widthOf(s, isTerminal) <= width) return s
+  let w = charWidth('…', isTerminal)
+  let out = ''
+  for (const ch of s) {
+    const cw = charWidth(ch, isTerminal)
+    if (w + cw > width) break
+    w += cw
+    out += ch
+  }
+  return out + '…'
+}
+
+const utf8Len = (s: string) => {
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 ? (i++, 4) : 3
+  }
+  return n
+}
+
+// 对话记录里的内容不可信：键名可能是 __proto__ 之类，只认对象自己的属性
+const own = <T,>(o: Record<string, T>, k: string): T | undefined => (Object.hasOwn(o, k) ? o[k] : undefined)
+const slot = <T,>(o: Record<string, T>, k: string, make: () => T): T => {
+  if (!Object.hasOwn(o, k)) {
+    Object.defineProperty(o, k, { value: make(), enumerable: true, writable: true, configurable: true })
+  }
+  return o[k]!
+}
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
+
+// ───────── 对话摘要 ─────────
+// 每个对话压成一份摘要：主记录和它的子代理记录合在一起，按“日期 × 模型·effort”汇总。
+// 摘要按对话 id 存进 $.store（跨对话、跨重启），所以对话再多也只增量读新增的部分；
+// 对话换了工作目录、记录文件搬到别处时，认 id 不认路径，不会重读也不会算两遍；
+// 对话被删除后摘要仍保留 RETAIN_DAYS 天，合计不会因为删对话而变小。
+// 摘要的算法变了就加一，旧摘要作废、全部重读。
+const DIGEST_V = 6
+const RECENT = 16 // 同一条回复会按内容块写成相邻的几行，记住最近这么多条的 id 用来去重
+const MAX_SNAPS = 64
+const MAX_MARKS = 400
+const MAX_SUB_MARKS = 200
+type Bucket = { input: number; cacheRead: number; output: number; usd: number }
+/** 一条（或并在一起的几条）回复：[时间, 金额] */
+type Mark = [number, number]
+/**
+ * 引擎退出时写下的一笔总账：
+ * [退出前主记录里最后一条回复的时间, 总账金额, 当时主记录里已列出的合计, 这本账从什么时候记起,
+ *  记起之后主记录里列出了多少（算不出为 -1）, 进程退出的时间]
+ * 旧版本留下的只有前 5 项，退出时间就用最后一条回复的时间顶替。
+ */
+type Snap = [number, number, number, number, number, number?]
+const exitOf = (s: Snap) => num(s[5]) || num(s[0])
+/** 一个记录文件读到哪了 */
+type FileState = {
+  size: number
+  offset: number
+  mtimeMs: number
+  recent: string[]
+  sumUsd: number
+  lastTs: number
+}
+type Digest = {
+  v: number
+  id: string
+  /** 记录文件现在所在的项目目录 */
+  dir: string
+  /** 发现文件不在了的时间；0 表示文件还在 */
+  gone: number
+  main: FileState
+  /** 子代理记录，键是它相对 <id>/subagents/ 的路径 */
+  subs: Record<string, FileState>
+  title: string
+  aiTitle: string
+  prompt: string
+  cwd: string
+  days: Record<string, Record<string, Bucket>>
+  snaps: Snap[]
+  /** 上一笔总账之后主记录里的回复，按时间排。用来算“新开的一本账”记起之后列出了多少 */
+  marks: Mark[]
+  /**
+   * 所有子代理记录里的回复，按时间排。每笔总账只和它那一段时间里列出的用量比，
+   * 所以子代理的用量要按回复的时间归段，不能整个文件算在一处（同一个子代理可能跨着一次退出接着跑）
+   */
+  subMarks: Mark[]
+  /** 子代理目录列过了、但还有几个文件没读完：不为 0 时每轮都要再去列，直到读完 */
+  subsLeft: number
+  /** 分叉出来的对话会接着父对话的账本记：[那本账的起始时间, 抄过来的最后一笔总账金额]；不是分叉就是 [0, 0] */
+  inherit: [number, number]
+  /** 这个对话是从哪个对话分叉出来的（记录里的 derived-from），没有就是空串 */
+  parent: string
+  /** 是 app 里的“旁支提问”（Side chat）：边栏里不单列，统计时并进它派生自的对话 */
+  isSide: boolean
+}
+
+const newFileState = (): FileState => ({ size: 0, offset: 0, mtimeMs: 0, recent: [], sumUsd: 0, lastTs: 0 })
+const newDigest = (id: string, dir: string): Digest => ({
+  v: DIGEST_V,
+  id,
+  dir,
+  gone: 0,
+  main: newFileState(),
+  subs: {},
+  title: '',
+  aiTitle: '',
+  prompt: '',
+  cwd: '',
+  days: {},
+  snaps: [],
+  marks: [],
+  subMarks: [],
+  subsLeft: 0,
+  inherit: [0, 0],
+  parent: '',
+  isSide: false,
+})
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isMarks = (m: unknown): m is Mark[] =>
+  Array.isArray(m) && m.every(x => Array.isArray(x) && x.length === 2 && isNum(x[0]) && isNum(x[1]))
+const isFileState = (f: unknown): f is FileState => {
+  const s = f as FileState
+  return (
+    !!s &&
+    typeof s === 'object' &&
+    isNum(s.size) &&
+    isNum(s.offset) &&
+    isNum(s.mtimeMs) &&
+    isNum(s.sumUsd) &&
+    isNum(s.lastTs) &&
+    Array.isArray(s.recent)
+  )
+}
+const isDigest = (d: unknown): d is Digest => {
+  const g = d as Digest
+  return (
+    !!g &&
+    typeof g === 'object' &&
+    // 旧算法留下的摘要一般作废重读；但对话已经被删、没法重读的，只要格式还认得就留着，
+    // 不然每次改算法，已删除对话的历史就全没了
+    (g.v === DIGEST_V || (typeof g.v === 'number' && g.gone > 0)) &&
+    typeof g.id === 'string' &&
+    isFileState(g.main) &&
+    !!g.subs &&
+    typeof g.subs === 'object' &&
+    Object.keys(g.subs).every(rel => isFileState(g.subs[rel])) &&
+    !!g.days &&
+    typeof g.days === 'object' &&
+    Array.isArray(g.snaps) &&
+    g.snaps.every(s => Array.isArray(s) && (s.length === 5 || s.length === 6) && s.every(isNum)) &&
+    Array.isArray(g.marks) &&
+    // 这一版的摘要必须带着子代理的时间记号；更早的版本没有，由 upgrade 补上
+    (g.v !== DIGEST_V || isMarks(g.subMarks))
+  )
+}
+const subsOf = (dg: Digest) => Object.keys(dg.subs).map(rel => dg.subs[rel]!)
+/** 存档里读出来的摘要：补上旧版本没有的字段 */
+const upgrade = (d: Digest) => {
+  if (typeof d.parent !== 'string') d.parent = ''
+  d.isSide = d.isSide === true
+  // 旧版本把一个子代理文件的用量整个记在它最后一条回复的时间上：照原样转成记号
+  if (!isMarks(d.subMarks)) {
+    d.subMarks = subsOf(d)
+      .filter(s => s.sumUsd > 0)
+      .map((s): Mark => [s.lastTs, s.sumUsd])
+      .sort((a, b) => a[0] - b[0])
+  }
+  if (!isNum(d.subsLeft)) d.subsLeft = 0
+  if (!Array.isArray(d.inherit) || d.inherit.length !== 2 || !d.inherit.every(isNum)) d.inherit = [0, 0]
+  return d
+}
+/** 这份摘要一共读过多少字节：两个对话都读过同一份记录时，谁读得远用谁的 */
+const progress = (dg: Digest) => subsOf(dg).reduce((n, s) => n + s.offset, dg.main.offset)
+/** 这个对话最后一次有动静是什么时候。子代理也算：主记录还没读到、只读了子代理记录的摘要不能被当成过期的清掉 */
+const lastActive = (dg: Digest) =>
+  subsOf(dg).reduce((n, s) => Math.max(n, s.lastTs, s.mtimeMs), Math.max(dg.main.lastTs, dg.main.mtimeMs))
+/** 上一笔总账之后、从 start 起主记录里列出了多少；不知道 start 时算不出，返回 -1 */
+const listedSince = (dg: Digest, start: number) => {
+  if (start <= 0) return -1
+  return dg.marks.reduce((n, m) => n + (num(m?.[0]) >= start ? num(m?.[1]) : 0), 0)
+}
+/**
+ * 往按时间排好的记号里加一条。超过上限时把挨得最近的两条并成一条（时间取后一条的）：
+ * 一段连续的活动里回复挨得近，进程重启前后隔得远，所以先并掉的总是同一段里的；
+ * cuts 是已经知道的分界时间（各笔总账的退出时间和起始时间），跨着分界的两条不并。
+ */
+const addMark = (marks: Mark[], ts: number, usd: number, max: number, cuts: number[]) => {
+  let at = marks.length
+  while (at > 0 && marks[at - 1]![0] > ts) at -= 1
+  marks.splice(at, 0, [ts, usd])
+  if (marks.length <= max) return
+  let best = -1
+  let bestGap = Infinity
+  let c = 0
+  for (let i = 0; i + 1 < marks.length; i++) {
+    const a = marks[i]![0]
+    const b = marks[i + 1]![0]
+    while (c < cuts.length && cuts[c]! < a) c += 1
+    const isCut = a < b && c < cuts.length && cuts[c]! <= b
+    if (!isCut && b - a < bestGap) {
+      best = i
+      bestGap = b - a
+    }
+  }
+  // 每一对都跨着分界（分界比记号还多，实际不会出现）：并掉最早的一对
+  if (best < 0) best = 0
+  marks[best + 1]![1] += marks[best]![1]
+  marks.splice(best, 1)
+}
+/** 一个对话已经知道的分界时间，从小到大 */
+const cutsOf = (dg: Digest) => {
+  const cuts: number[] = []
+  for (const s of dg.snaps) {
+    if (exitOf(s) > 0) cuts.push(exitOf(s))
+    if (num(s[3]) > 0) cuts.push(num(s[3]))
+  }
+  return cuts.sort((a, b) => a - b)
+}
+
+// 读一行记录。只有主记录里的标题、总账、第一句话才算数；用量行主记录和子代理记录都算。
+const parseLine = (line: string, dg: Digest, file: FileState, isMain: boolean, fallbackTs: number) => {
+  // 先用子串粗筛，筛中的再整行解析一次，按顶层的 type 分派
+  const isCandidate =
+    line.includes('"type":"assistant"') ||
+    (isMain &&
+      (line.includes('"type":"custom-title"') ||
+        line.includes('"type":"ai-title"') ||
+        line.includes('"type":"cost-state"') ||
+        line.includes('"type":"derived-from"') ||
+        line.includes('"type":"relocated"') ||
+        (!dg.prompt && line.includes('"type":"user"'))))
+  if (!isCandidate) return
+  let o: any
+  try {
+    o = JSON.parse(line)
+  } catch {
+    return // 半行或坏行
+  }
+  if (!o || typeof o !== 'object') return
+  // 分叉出来的对话（比如 /btw 的旁支）会把父对话的历史整段抄进自己的记录，
+  // 抄来的行还带着父对话的 sessionId：那些用量属于父对话，这里不算
+  const isOwn = typeof o.sessionId !== 'string' || o.sessionId === dg.id
+
+  if (o.type === 'assistant') {
+    const m = o.message
+    const u = m?.usage
+    if (!u || typeof u !== 'object' || typeof m.id !== 'string' || typeof m.model !== 'string') return
+    if (m.model.startsWith('<') || !isOwn) return
+    if (file.recent.includes(m.id)) return
+    file.recent.push(m.id)
+    if (file.recent.length > RECENT) file.recent.shift()
+    if (isMain && typeof o.cwd === 'string' && o.cwd) dg.cwd = clean(o.cwd.slice(0, 400))
+    const [, pin, pout, pread] = priceOf(m.model)
+    const fast = u.speed === 'fast' ? 2 : 1
+    const cr = num(u.cache_read_input_tokens)
+    const cw = num(u.cache_creation_input_tokens)
+    const c1h = Math.min(cw, num(u.cache_creation?.ephemeral_1h_input_tokens))
+    const c5m = cw - c1h
+    const inp = num(u.input_tokens)
+    const out = num(u.output_tokens)
+    const usd =
+      (fast * (inp * pin + out * pout + cr * pread + c5m * pin * 1.25 + c1h * pin * 2)) / 1e6 +
+      num(u.server_tool_use?.web_search_requests) * WEB_SEARCH_USD
+    const ts = Date.parse(o.timestamp) || file.lastTs || fallbackTs
+    const effort = typeof o.effort === 'string' ? o.effort.slice(0, 16) : ''
+    const key = clean(modelName(m.model) + (effort ? ` · ${effort}` : '') + (fast === 2 ? ' · fast' : ''))
+    const b = slot(slot(dg.days, dayKey(ts), () => ({}) as Record<string, Bucket>), key, () => ({
+      input: 0,
+      cacheRead: 0,
+      output: 0,
+      usd: 0,
+    }))
+    b.input += inp + cw
+    b.cacheRead += cr
+    b.output += out
+    b.usd += usd
+    file.sumUsd += usd
+    file.lastTs = Math.max(file.lastTs, ts)
+    if (isMain) addMark(dg.marks, ts, usd, MAX_MARKS, [])
+    else addMark(dg.subMarks, ts, usd, MAX_SUB_MARKS, dg.subMarks.length >= MAX_SUB_MARKS ? cutsOf(dg) : [])
+    return
+  }
+  if (!isMain) return
+  if (o.type === 'custom-title') {
+    if (typeof o.customTitle === 'string') {
+      const text = clean(o.customTitle.slice(0, 200)).trim()
+      // app 开旁支提问时先给它起名 Side chat，再换成 “btw: 问的那句话”
+      if (isOwn && (text === 'Side chat' || text.startsWith('btw:'))) dg.isSide = true
+      if (text !== 'Side chat') dg.title = text
+    }
+  } else if (o.type === 'derived-from') {
+    // 这个对话派生自哪个对话：[{ id, via: 'fork' }, …]
+    const from = isOwn && Array.isArray(o.sessions) ? o.sessions.find((x: any) => x?.via === 'fork' && typeof x.id === 'string') : undefined
+    if (from && from.id !== dg.id) dg.parent = from.id.slice(0, 80)
+  } else if (o.type === 'relocated') {
+    // 对话搬到了别的文件夹：不用等模型下一次回复，文件夹马上跟着换
+    if (isOwn && typeof o.relocatedCwd === 'string' && o.relocatedCwd) dg.cwd = clean(o.relocatedCwd.slice(0, 400))
+  } else if (o.type === 'ai-title') {
+    if (typeof o.aiTitle === 'string') dg.aiTitle = clean(o.aiTitle.slice(0, 200)).trim()
+  } else if (o.type === 'cost-state') {
+    const total = o.totalCostUSD
+    if (!isNum(total) || total < 0) return
+    const start = isNum(o.startTime) && o.startTime > 0 ? o.startTime : 0
+    if (!isOwn) {
+      // 分叉时抄过来的父对话的总账：引擎会让分叉接着这本账往下记，记住它记到了多少（以最后抄到的一笔为准）
+      if (start > 0) dg.inherit = [start, total]
+      return
+    }
+    // 进程是什么时候退出的：这本账的起始时间 + 记了多久。最后一条主回复之后才答完的子代理也在这笔账里，
+    // 所以这一段到退出时间为止，不是到最后一条主回复为止
+    const exitAt =
+      start > 0 && isNum(o.totalDuration) && o.totalDuration >= 0 ? Math.max(file.lastTs, start + o.totalDuration) : file.lastTs
+    dg.snaps.push([file.lastTs, total, file.sumUsd, start, listedSince(dg, start), exitAt])
+    if (dg.snaps.length > MAX_SNAPS) {
+      // 太多就丢掉最早的一笔。后一笔若接着同一本账，它“记起之后列出了多少”要把丢掉的那一段也算上，
+      // 不然整本账的累计金额只和最后一段列出的用量比，前面几段会被当成后台请求再算一遍
+      const old = dg.snaps.shift()!
+      const first = dg.snaps[0]!
+      if (first[3] > 0 && (first[3] === old[3] || first[3] <= exitOf(old))) {
+        first[4] = old[4] >= 0 && first[4] >= 0 ? old[4] + first[4] : -1
+      }
+    }
+    dg.marks = []
+  } else if (o.type === 'user' && !dg.prompt && !o.isSidechain && !o.isMeta) {
+    const c = o.message?.content
+    const text = typeof c === 'string' ? c : Array.isArray(c) ? (c.find((b: any) => b?.type === 'text')?.text ?? '') : ''
+    const t = clean(String(text).slice(0, 400)).trim()
+    // 按字符数截（不是按 UTF-16 单元），不会把一个表情截成两半
+    if (t && !t.startsWith('<')) dg.prompt = [...t.replace(/\s+/g, ' ')].slice(0, 40).join('')
+  }
+}
+
+const digests = new Map<string, Digest>()
+let isScanning = false
+// 正在跑的那一轮最近一次有进展的时间；每开一轮编号加一，被顶替掉的旧一轮发现编号变了就收手
+let scanBeatAt = 0
+let scanGen = 0
+// 最近一次从引擎问到的时间（定时器每 30 秒问一次）。判断“上一轮是不是卡住了”用它：不用等、也不依赖系统时钟
+let knownNow = 0
+let isRescanWanted = false
+// 还有没读完的文件时约好的“稍后接着读”：同一时间只留一个
+let rerun: { cancel: () => void } | undefined
+let hasStoreWarned = false
+let hasScanWarned = false
+let hasOpenWarned = false
+// 上一轮扫描是哪天、当时本对话的实时费用是多少、本对话的记录是哪个文件：变了就该再扫一轮
+let scannedDay = ''
+let scannedLive = -1
+let scannedTranscript: string | null = null
+// 项目目录会越攒越多：平时只列最近活跃的那些，隔一阵（或用户要求时）才全部列一遍
+const SWEEP_MS = 10 * 60 * 1000
+let sweptAt = 0
+let isSweepWanted = true
+let knownDirs = new Set<string>()
+// 这个对话里面板当前的样子：'' 表示还没同步过
+let paneMode = ''
+// 用户点了 ✕ 但“全局关闭”还没写进存档
+let isOffPending = false
+// 上次从存档应用过来的设置（JSON）：没变就不用再写状态
+let appliedPrefs = ''
+// 面板里的按钮一个一个处理：上一下还没写完存档，下一下先等着
+let viewQueue: Promise<unknown> = Promise.resolve()
+// 引擎上次报给这个对话的限额读数，和已经显示出来的那份（JSON）
+let ownLimits: Limit[] = []
+let ownLimitsSeen = ''
+let shownLimits = ''
+// 从账号用量接口问来的完整限额，和上次去问的时间
+let planLimits: Limit[] = []
+let planTriedAt = 0
+let hasCleanedDebug = false
+
+// 把一个记录文件从上次读到的地方接着读完。直接改 dg 和 file：调用方传进来的是副本，读失败就整份丢掉。
+async function readInto(
+  $: EngineInterface,
+  path: string,
+  size: number,
+  dg: Digest,
+  file: FileState,
+  isMain: boolean,
+  fallbackTs: number,
+) {
+  const CHUNK = 3 * 1024 * 1024
+  let offset = file.offset
+  let carry = ''
+  while (offset < size) {
+    const length = Math.min(CHUNK, size - offset)
+    const text = await $.fs.read(path, { offset, length })
+    if (typeof text !== 'string') throw new Error('fs.read 没有返回文本')
+    offset += length
+    const buf = carry + text
+    const nl = buf.lastIndexOf('\n')
+    if (nl < 0) {
+      carry = buf
+      continue
+    }
+    carry = buf.slice(nl + 1)
+    for (const line of buf.slice(0, nl).split('\n')) if (line) parseLine(line, dg, file, isMain, fallbackTs)
+  }
+  // 末尾不完整的一行留到下次再读。被截断的多字节字符会让这里多算几个字节，
+  // 下次就从稍早一点的位置读起，多读到的只是上一行的尾巴，解析不了、自然跳过。
+  file.offset = Math.max(0, size - utf8Len(carry))
+  file.size = size
+}
+
+// 列出一个对话的子代理记录。工作流的子代理在更深一层：subagents/workflows/<运行>/agent-*.jsonl
+async function listSubs($: EngineInterface, base: string) {
+  const out: { rel: string; path: string; size: number; mtimeMs: number }[] = []
+  const stack: [string, string, number][] = [[base, '', 0]]
+  let dirs = 0
+  while (stack.length > 0) {
+    const [dir, rel, depth] = stack.pop()!
+    let entries
+    try {
+      entries = await $.fs.list(dir)
+    } catch {
+      continue // 没有这个目录
+    }
+    for (const f of entries) {
+      if (f.kind === 'file') {
+        if (f.name.startsWith('agent-') && f.name.endsWith('.jsonl')) {
+          out.push({ rel: rel + f.name, path: `${dir}/${f.name}`, size: f.size, mtimeMs: f.mtimeMs })
+        }
+      } else if (f.kind === 'dir' && depth < 3 && dirs < 500) {
+        dirs += 1
+        stack.push([`${dir}/${f.name}`, `${rel}${f.name}/`, depth + 1])
+      }
+    }
+  }
+  return out
+}
+
+async function scan($: EngineInterface) {
+  // 上一轮还没完就先记一笔，等它完了再补一轮；超过 5 分钟没有任何进展的那一轮不再等，由这一轮顶替
+  if (isScanning && knownNow - scanBeatAt < 300_000) {
+    isRescanWanted = true
+    return
+  }
+  isScanning = true
+  scanBeatAt = knownNow
+  isRescanWanted = false
+  // 这一轮自己就会接着读，之前约好的那次不用了
+  rerun?.cancel()
+  rerun = undefined
+  const gen = ++scanGen
+  // 被顶替掉的旧一轮手里的目录清单是过时的：每次等完引擎都先看一眼，发现被顶替就收手，什么都不再改
+  const isStale = () => gen !== scanGen
+  let isBacklogLeft = false
+  try {
+    const now = await $.clock.now()
+    knownNow = now
+    scanBeatAt = now
+    let liveUsd: number | undefined
+    let liveStart = 0
+    try {
+      const usage = await $.session.usage()
+      liveUsd = usage.cost?.usd
+      liveStart = isNum(usage.startedAt) ? usage.startedAt : 0
+    } catch {
+      // 拿不到实时费用就只用记录里的
+    }
+    let transcript = ''
+    try {
+      transcript = String((await $.session.info()).transcriptPath ?? '')
+    } catch {
+      // 不知道自己的记录在哪：这一轮只用已有的摘要
+    }
+    scannedTranscript = transcript
+    const located = /^((.+)\/[^/]+)\/([^/]+)\.jsonl$/.exec(transcript.replace(/\\/g, '/'))
+    const selfDir = located?.[1]
+    const root = located?.[2]
+    const selfId = located?.[3] ?? ''
+
+    // 只保留这个时间点以后动过的对话：默认 RETAIN_DAYS 天；存档放不下时会被收紧（见下面存盘处）
+    let retainFrom = now - RETAIN_DAYS * DAY
+    // 别的对话可能已经读过更多：谁读得远用谁的；我读得更远的，这一轮要写回去
+    let isDirty = false
+    let stored: unknown
+    try {
+      stored = await $.store.get('digests')
+      const tightened = await $.store.get('retainFrom')
+      if (typeof tightened === 'number' && tightened > retainFrom && tightened <= now) retainFrom = tightened
+    } catch {
+      // 读不到存档就当它是空的
+    }
+    if (isStale()) return
+    scanBeatAt = knownNow
+    const storedMap = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>
+    for (const id of Object.keys(storedMap)) {
+      const d = storedMap[id]
+      if (!isDigest(d) || d.id !== id) continue
+      upgrade(d)
+      const mine = digests.get(id)
+      if (!mine || progress(d) > progress(mine)) digests.set(id, d)
+    }
+    for (const [id, mine] of digests) {
+      const d = own(storedMap, id)
+      if (!isDigest(d) || progress(mine) > progress(d)) isDirty = true
+    }
+
+    // 列出磁盘上现有的主记录。全量：每个项目目录都列；平时：只列新出现的目录、
+    // 最近一天有对话动过的目录和本对话所在的目录（别的目录里的对话当作没变）
+    type Found = { id: string; dir: string; size: number; mtimeMs: number; hasDir: boolean }
+    const found = new Map<string, Found>()
+    const isFullSweep = isSweepWanted || now - sweptAt >= SWEEP_MS
+    const hot = new Set<string>(selfDir ? [selfDir] : [])
+    for (const dg of digests.values()) if (!dg.gone && now - lastActive(dg) < DAY) hot.add(dg.dir)
+    let isListingWhole = root !== undefined
+    if (root !== undefined) {
+      let projects: Awaited<ReturnType<EngineInterface['fs']['list']>> = []
+      try {
+        projects = await $.fs.list(root)
+      } catch {
+        isListingWhole = false
+      }
+      const seen = new Set<string>()
+      for (const proj of projects) {
+        if (proj.kind !== 'dir') continue
+        const dir = `${root}/${proj.name}`
+        seen.add(dir)
+        if (!isFullSweep && knownDirs.has(dir) && !hot.has(dir)) continue
+        try {
+          const entries = await $.fs.list(dir)
+          const dirNames = new Set(entries.filter(f => f.kind === 'dir').map(f => f.name))
+          for (const f of entries) {
+            if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
+            const id = f.name.slice(0, -6)
+            // 同一个对话在两个目录里都有（搬家留了旧的一份）：认最近改过的那份
+            const prev = found.get(id)
+            if (prev && prev.mtimeMs >= f.mtimeMs) continue
+            found.set(id, { id, dir, size: f.size, mtimeMs: f.mtimeMs, hasDir: dirNames.has(id) })
+          }
+        } catch {
+          isListingWhole = false
+        }
+      }
+      if (isStale()) return
+      scanBeatAt = knownNow
+      if (isListingWhole) {
+        knownDirs = seen
+        if (isFullSweep) {
+          sweptAt = now
+          isSweepWanted = false
+        }
+      }
+    }
+    // 只有全量又没出错的那一轮，才敢说“没列到的对话是被删了”
+    const canTellGone = isFullSweep && isListingWhole
+
+    // 找出有变化、需要接着读的文件
+    type Job = { id: string; dir: string; rel: string; path: string; size: number; mtimeMs: number }
+    const jobs: Job[] = []
+    // 这一轮列过子代理目录的对话：还剩几个子代理文件没读
+    const subsUnread = new Map<string, number>()
+    for (const f of found.values()) {
+      if (f.mtimeMs < retainFrom) continue // 太久没动的不读，也不留摘要
+      let dg = digests.get(f.id)
+      // 平时只列了一部分目录：这份比读过的短、又不在原来的目录里，多半是搬家留下的旧副本，
+      // 新的那份所在的目录这一轮没列到。等全部列一遍时再判断，不能拿旧副本把读好的摘要冲掉
+      if (dg && !canTellGone && dg.dir !== f.dir && f.size < dg.main.offset) continue
+      if (dg && (f.size < dg.main.offset || dg.v !== DIGEST_V)) {
+        // 文件比读过的还短（被重写过），或者摘要是旧算法留下的而文件又回来了：整份重来
+        digests.delete(f.id)
+        dg = undefined
+        isDirty = true
+      }
+      if (dg && (dg.dir !== f.dir || dg.gone)) {
+        // 搬了目录或者又出现了：内容没变，改个地址就行
+        dg.dir = f.dir
+        dg.gone = 0
+        isDirty = true
+      }
+      const isMainChanged = !dg || dg.main.size !== f.size
+      if (isMainChanged) {
+        jobs.push({ id: f.id, dir: f.dir, rel: '', path: `${f.dir}/${f.id}.jsonl`, size: f.size, mtimeMs: f.mtimeMs })
+      }
+      // 子代理记录只在对话最近活跃时才去翻目录：它们写完就不再变。
+      // 例外是上次列出来却没读完的（一轮读不完被截断了）：记在摘要里，读完之前每轮都再列
+      const isSubsOwed = (dg?.subsLeft ?? 0) > 0
+      if (!f.hasDir || !(isMainChanged || isSubsOwed || f.id === selfId || now - f.mtimeMs < ACTIVE_MS)) continue
+      const subs = await listSubs($, `${f.dir}/${f.id}/subagents`)
+      if (isStale()) return
+      scanBeatAt = knownNow
+      if (dg && subs.some(s => (own(dg!.subs, s.rel)?.offset ?? 0) > s.size)) {
+        // 某个子代理记录变短了：它算进去的部分没法单独减掉，整份重来
+        digests.delete(f.id)
+        dg = undefined
+        isDirty = true
+        if (!isMainChanged) {
+          jobs.push({ id: f.id, dir: f.dir, rel: '', path: `${f.dir}/${f.id}.jsonl`, size: f.size, mtimeMs: f.mtimeMs })
+        }
+      }
+      let unread = 0
+      for (const s of subs) {
+        const known = dg ? own(dg.subs, s.rel) : undefined
+        if (known?.size !== s.size) {
+          jobs.push({ id: f.id, dir: f.dir, rel: s.rel, path: s.path, size: s.size, mtimeMs: s.mtimeMs })
+          unread += 1
+        }
+      }
+      subsUnread.set(f.id, unread)
+    }
+
+    // 一轮读不完的留到下一轮。先读当前对话，其余按对话最近动过的时间排；
+    // 同一个对话的文件挨在一起、主记录排最前：标题和总账先到，子代理的用量才知道该归到哪一段
+    const newest = new Map<string, number>()
+    for (const j of jobs) newest.set(j.id, Math.max(newest.get(j.id) ?? 0, j.mtimeMs))
+    jobs.sort((a, b) => {
+      if (a.id !== b.id) {
+        if (a.id === selfId || b.id === selfId) return a.id === selfId ? -1 : 1
+        return (newest.get(b.id) ?? 0) - (newest.get(a.id) ?? 0) || (a.id < b.id ? -1 : 1)
+      }
+      if (a.rel === '' || b.rel === '') return a.rel === b.rel ? 0 : a.rel === '' ? -1 : 1
+      return b.mtimeMs - a.mtimeMs || (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)
+    })
+    let readFiles = 0
+    let readBytes = 0
+    let skipped = 0
+    for (const [i, job] of jobs.entries()) {
+      if (readFiles >= SCAN_FILES || readBytes >= SCAN_BYTES) {
+        skipped = jobs.length - i
+        break
+      }
+      // 主记录这一轮没读成（排在它前面、却还没有摘要）：它的子代理记录先不读。
+      // 只有子代理没有主记录的半份摘要没有标题、算不了总账，还可能因为“太久没动”被清掉又重读
+      if (job.rel !== '' && !digests.has(job.id)) continue
+      // 在副本上读，读成了才换上去：读到一半失败不会留下半截数字
+      const work = clone(digests.get(job.id) ?? newDigest(job.id, job.dir))
+      const file = job.rel === '' ? work.main : slot(work.subs, job.rel, newFileState)
+      const from = file.offset
+      // 清单是这一轮开头列的：别的一轮已经读得比它还远的话，照着清单读只会把进度往回拨
+      if (job.size < from) continue
+      try {
+        await readInto($, job.path, job.size, work, file, job.rel === '', job.mtimeMs)
+        if (isStale()) return
+        scanBeatAt = knownNow
+        file.mtimeMs = job.mtimeMs
+        work.dir = job.dir
+        work.gone = 0
+        digests.set(job.id, work)
+        isDirty = true
+        readFiles += 1
+        readBytes += Math.max(0, job.size - from)
+        if (job.rel !== '') subsUnread.set(job.id, Math.max(0, (subsUnread.get(job.id) ?? 0) - 1))
+      } catch {
+        if (isStale()) return
+        // 读不了的文件这轮跳过，下一轮再试
+      }
+    }
+    for (const [id, left] of subsUnread) {
+      const dg = digests.get(id)
+      if (dg && dg.subsLeft !== left) {
+        dg.subsLeft = left
+        isDirty = true
+      }
+    }
+    const pending = Math.max(0, jobs.length - readFiles)
+    // 因为一轮的上限而没轮到的、这一轮又确实读动了：不等 2 分钟，稍后接着读。
+    // 接着读的那一轮要把所有目录都列一遍：没读完的文件可能在平时不列的目录里。
+    // 读失败的文件不算：它们按平时的节奏重试，不然一个永远读不了的文件会让扫描 2 秒一轮转个不停
+    isBacklogLeft = skipped > 0 && readFiles > 0
+    if (isBacklogLeft) isSweepWanted = true
+
+    // 文件不在了：标记为已删除，摘要留着；太久没动的摘要清掉
+    for (const [id, dg] of digests) {
+      if (!found.has(id) && canTellGone && !dg.gone) {
+        dg.gone = now
+        isDirty = true
+      }
+      if (lastActive(dg) < retainFrom) {
+        digests.delete(id)
+        isDirty = true
+      }
+    }
+    let tightenedTo = retainFrom > now - RETAIN_DAYS * DAY ? retainFrom : 0
+    if (isDirty) {
+      // 写完就不再变的子代理记录，去重用的 id 不用留着占地方
+      for (const dg of digests.values()) {
+        for (const s of subsOf(dg)) if (s.recent.length > 0 && now - s.mtimeMs > ACTIVE_MS) s.recent = []
+      }
+      // 存档快放不下时，从最久没动的对话开始丢，并把保留期限收紧到留下来的最老的那个，
+      // 这样被丢掉的对话下一轮不会又被读回来。期限记在存档里，所有对话共用。
+      if (JSON.stringify(Object.fromEntries(digests)).length > STORE_BUDGET) {
+        const byAge = [...digests.values()].sort((a, b) => lastActive(a) - lastActive(b))
+        while (byAge.length > 1 && JSON.stringify(Object.fromEntries(digests)).length > STORE_BUDGET) {
+          for (const dg of byAge.splice(0, Math.max(1, Math.floor(byAge.length / 10)))) digests.delete(dg.id)
+        }
+        tightenedTo = lastActive(byAge[0]!)
+        try {
+          await $.store.set('retainFrom', tightenedTo)
+        } catch {
+          // 记不下来的话下一轮会再收紧一次
+        }
+      }
+      try {
+        await $.store.set('digests', Object.fromEntries(digests))
+      } catch (err) {
+        if (!hasStoreWarned) $.ui.log(`usage-bar: 摘要没能存下来，下次启动会重新读取: ${String(err)}`)
+        hasStoreWarned = true
+      }
+    }
+    if (isStale()) return
+
+    // 摘要 → 每个对话一行
+    const today = dayKey(now)
+    const weekFrom = dayBefore(now, 6)
+    const monthFrom = dayBefore(now, 29)
+    const add = (a: Amounts, day: string, v: number) => {
+      a.all += v
+      if (day >= monthFrom) a.month += v
+      if (day >= weekFrom) a.week += v
+      if (day === today) a.today += v
+    }
+    const sum: Summary = { usd: zero(), tok: zero(), pending, since: tightenedTo, failed: false, scannedAt: now, base: 0 }
+    const me = digests.get(selfId)
+    if (me && me.snaps.length === 0 && num(me.inherit?.[0]) > 0 && liveStart === me.inherit[0] && num(liveUsd) >= num(me.inherit[1])) {
+      sum.base = num(me.inherit[1])
+    }
+    type Draft = { dg: Digest; row: Row; shares: Map<string, number>; bg: number }
+    const drafts = new Map<string, Draft>()
+    for (const dg of digests.values()) {
+      const isSelf = dg.id === selfId
+      const subs = subsOf(dg)
+      const usd = zero()
+      const tok = zero()
+      const shares = new Map<string, number>()
+      let input = 0
+      let cacheRead = 0
+      let output = 0
+      for (const day of Object.keys(dg.days)) {
+        const keys = dg.days[day]!
+        for (const key of Object.keys(keys)) {
+          // 存档里的数字也过一遍：坏掉的（比如被写成 null）按 0 算
+          const b = keys[key]!
+          const cost = num(b.usd)
+          input += num(b.input)
+          cacheRead += num(b.cacheRead)
+          output += num(b.output)
+          shares.set(key, (shares.get(key) ?? 0) + cost)
+          add(usd, day, cost)
+          add(tok, day, num(b.input) + num(b.cacheRead) + num(b.output))
+        }
+      }
+      if (input + cacheRead + output === 0) continue
+
+      // 后台请求：引擎总账里有、对话记录里没有的那部分（自动模式的安全检查、联网搜索等）。
+      // 一本账从它的起始时间记起，进程正常退出时写下一笔总账；之后每次恢复都接着同一本账记（累计），
+      // 起始时间不变。只有还没写过总账就被强杀的对话，重开时才另起一本。
+      // 每笔总账只和它自己那一段（上一笔退出之后、这一笔退出之前）里列出的用量比，多出来的就是后台请求。
+      // 被强杀的那一段没有总账，后台部分无从得知，算 0；而且它列出的用量会算进下一段、
+      // 把下一段的后台部分抵掉一些：宁可少算，不多算。
+      const subsIn = (from: number, to: number) =>
+        dg.subMarks.reduce((n, m) => n + (num(m?.[0]) >= from && num(m?.[0]) <= to ? num(m?.[1]) : 0), 0)
+      let bg = 0
+      let prevLedger = 0
+      let prevListed = 0
+      let prevAt = 0
+      let prevStart = 0
+      const inheritedStart = num(dg.inherit?.[0])
+      const inherited = num(dg.inherit?.[1])
+      const settle = (ledger: number, listed: number, at: number, start: number, since: number, day: string) => {
+        let grown: number
+        let listedGrown: number
+        if (start > 0 && prevAt > 0 && (start === prevStart || start <= prevAt)) {
+          // 起始时间和上一笔一样（或早于上一笔的退出时间）：还是同一本账，看增量
+          grown = ledger - prevLedger
+          listedGrown = listed - prevListed
+        } else if (prevAt === 0 && inheritedStart > 0 && start === inheritedStart && ledger >= inherited) {
+          // 分叉出来的对话的第一笔：接着父对话那本账记的，父对话已经记到的部分不是它花的
+          grown = ledger - inherited
+          listedGrown = listed
+        } else if (start > 0 && since >= 0) {
+          // 新开的一本账：它只管 start 之后的用量
+          grown = ledger
+          listedGrown = since + subsIn(start, at)
+        } else {
+          // 不知道这本账从哪记起：保守估计，宁可少算
+          grown = ledger >= prevLedger ? ledger - prevLedger : ledger
+          listedGrown = listed - prevListed
+        }
+        prevLedger = ledger
+        prevListed = listed
+        prevAt = at
+        prevStart = start
+        const extra = grown - Math.max(0, listedGrown)
+        if (!(extra >= 0.0005)) return
+        bg += extra
+        add(usd, day, extra)
+      }
+      // 后台部分记在哪一天：这一段里最后一条主回复那天；这一段里一条主回复都没有，就记在这一段结束的时候
+      for (const snap of dg.snaps) {
+        const [ts, ledger, mainSum, start, since] = snap
+        const at = exitOf(snap) || dg.main.mtimeMs
+        const from = Math.max(prevAt, start === prevStart ? 0 : start)
+        settle(ledger, mainSum + subsIn(0, at), at, start, since, dayKey(ts > from ? ts : at))
+      }
+      // 本对话还在跑，没退出过的这一段用引擎的实时数字。记在哪一天的规矩和上面一样（这一段还没结束，就是今天），
+      // 这样窗口开着过夜时，昨天花的后台部分不会跟着日历跑到今天，进程退出后也不会再换一天
+      if (isSelf && isNum(liveUsd)) {
+        const from = Math.max(prevAt, liveStart === prevStart ? 0 : liveStart)
+        const day = dg.main.lastTs > from ? dayKey(Math.min(now, dg.main.lastTs)) : today
+        settle(liveUsd, dg.main.sumUsd + subsIn(0, Infinity), Infinity, liveStart, listedSince(dg, liveStart), day)
+      }
+
+      for (const k of RANGE_KEYS) {
+        sum.usd[k] += usd[k]
+        sum.tok[k] += tok[k]
+      }
+      drafts.set(dg.id, {
+        dg,
+        shares,
+        bg,
+        row: {
+          id: dg.id,
+          title: dg.title || dg.aiTitle || dg.prompt || dg.id.slice(0, 8),
+          folder: folderOf(dg.cwd),
+          lastAt: subs.reduce((n, s) => Math.max(n, s.lastTs), dg.main.lastTs) || dg.main.mtimeMs,
+          isSelf,
+          isGone: dg.gone > 0,
+          input,
+          cacheRead,
+          output,
+          usd,
+          parts: [],
+          sides: 0,
+        },
+      })
+    }
+
+    // 旁支提问（Side chat）在 app 的边栏里不是单独的对话：把它并进它派生自的那个对话。
+    // 当前就在旁支里、或者那个对话已经不在统计里了，才单列一行。
+    const homeOf = (d: Draft) => {
+      let home = d
+      for (let hops = 0; hops < 4 && home.dg.isSide && !home.row.isSelf; hops++) {
+        const up = drafts.get(home.dg.parent)
+        if (!up || up === home) break
+        home = up
+      }
+      return home
+    }
+    // 先把每个旁支该并到哪算好再动手：旁支里再开的旁支要顺着找到最上面那个对话，中途不能有人先被并掉
+    const homeMap = new Map([...drafts.values()].map(d => [d, homeOf(d)] as const))
+    for (const [d, near] of homeMap) {
+      if (near === d) continue
+      let home = near
+      for (let hops = 0; hops < 64; hops++) {
+        const up = homeMap.get(home)
+        if (!up || up === home) break
+        home = up
+      }
+      for (const k of RANGE_KEYS) home.row.usd[k] += d.row.usd[k]
+      home.row.input += d.row.input
+      home.row.cacheRead += d.row.cacheRead
+      home.row.output += d.row.output
+      home.row.lastAt = Math.max(home.row.lastAt, d.row.lastAt)
+      home.row.sides += 1
+      home.bg += d.bg
+      for (const [key, v] of d.shares) home.shares.set(key, (home.shares.get(key) ?? 0) + v)
+      drafts.delete(d.dg.id)
+    }
+
+    const rows: Row[] = []
+    for (const d of drafts.values()) {
+      let parts: Share[] = [...d.shares].map(([label, v]) => ({ label, usd: v })).sort((a, b) => b.usd - a.usd)
+      if (parts.length > 4) {
+        const rest = parts.slice(4).reduce((n, s) => n + s.usd, 0)
+        parts = [...parts.slice(0, 4), { label: '其他', usd: rest }]
+      }
+      if (d.bg >= 0.005) parts.push({ label: BG, usd: d.bg })
+      d.row.parts = parts
+      // 单列出来的旁支：标题是当时问的那句话，前面标明它是旁支
+      if (d.dg.isSide) d.row.title = `旁支：${d.row.title.replace(/^btw:\s*/i, '')}`
+      rows.push(d.row)
+    }
+    rows.sort((a, b) => b.lastAt - a.lastAt)
+    const kept = rows.slice(0, ROWS_MAX)
+    // 当前对话再旧也要留在列表里
+    const mine = rows.find(r => r.isSelf)
+    if (mine && !kept.includes(mine)) kept.push(mine)
+    await update($, rowsA, () => kept)
+    await update($, summaryA, () => sum)
+    scannedDay = today
+    scannedLive = isNum(liveUsd) ? liveUsd : -1
+  } catch (err) {
+    // 被顶替掉的旧一轮出的错不作数：新一轮自己会报
+    if (isStale()) return
+    // 只在对话里提一次，之后的记到调试日志；面板上会一直显示出错了
+    $.ui.log(`usage-bar: 扫描对话记录失败: ${String(err)}`, hasScanWarned ? { to: 'debug' } : undefined)
+    hasScanWarned = true
+    try {
+      await update($, summaryA, s => ({ ...s, failed: true }))
+    } catch {
+      // 连状态都写不了就算了
+    }
+  } finally {
+    // 被顶替掉的旧一轮不碰这些：锁在新一轮手里
+    if (!isStale()) {
+      isScanning = false
+      if (isRescanWanted) void scan($)
+      else if (isBacklogLeft) rerun = $.clock.after(2_000, () => void scan($))
+    }
+  }
+}
+
+// 面板开关是全局的（存在 $.store 里）：每个对话定时对一下，开着的就都开着
+async function syncPane($: EngineInterface) {
+  try {
+    // 用户点了 ✕ 但那次没写进存档：先补写，写不成就先别把面板开回来
+    if (isOffPending) {
+      await $.store.set('pane', 'off')
+      isOffPending = false
+    }
+    if ((await $.session.surfaces()).length === 0) return
+    const want = await $.store.get('pane')
+    const mode = want === 'full' || want === 'mini' ? want : 'off'
+    const isOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
+    if (mode === 'off') {
+      paneMode = 'off'
+      if (isOpen) await $.ui.close({ id: PANE })
+      return
+    }
+    if (isOpen && (paneMode === mode || paneMode === '')) {
+      paneMode = mode
+      return
+    }
+    if (isOpen) await $.ui.close({ id: PANE })
+    paneMode = mode
+    const opened = await $.ui.open(
+      mode === 'mini' ? { id: PANE, title: '对话用量', placement: 'widget' } : { id: PANE, title: '对话用量' },
+    )
+    // 界面太窄等原因没给安置：面板挂着等，记一笔到调试日志方便排查
+    if (!opened.isPlaced && !hasOpenWarned) {
+      hasOpenWarned = true
+      $.ui.log(`usage-bar: 面板没有被安置: ${opened.reason}`, { to: 'debug' })
+    }
+  } catch {
+    // 界面没接上或开关被拒绝：下一次定时再试
+  }
+}
+
+// 存档里的范围、排序、分组：只留认得的值
+type Prefs = Pick<View, 'range' | 'sort' | 'isGrouped'>
+const prefsOf = (p: unknown): Partial<Prefs> => {
+  if (!p || typeof p !== 'object') return {}
+  const { range, sort, isGrouped } = p as Record<string, unknown>
+  const found = RANGES.find(r => r[0] === range)
+  return {
+    ...(found ? { range: found[0] } : {}),
+    ...(sort === 'cost' || sort === 'recent' ? { sort } : {}),
+    ...(typeof isGrouped === 'boolean' ? { isGrouped } : {}),
+  }
+}
+
+// 范围、排序、分组也是全局的：在一个对话里改了，其他对话几秒内跟上。
+// 展开了哪个对话、翻到第几页仍然各管各的。
+async function syncPrefs($: EngineInterface) {
+  try {
+    const p = await $.store.get('prefs')
+    if (!p || typeof p !== 'object') return
+    // 和上次应用的一样就什么都不做，免得每 5 秒白写一次状态
+    const json = JSON.stringify(p)
+    if (json === appliedPrefs) return
+    const want = prefsOf(p)
+    await update($, viewA, v => {
+      const next = { range: want.range ?? v.range, sort: want.sort ?? v.sort, isGrouped: want.isGrouped ?? v.isGrouped }
+      if (next.range === v.range && next.sort === v.sort && next.isGrouped === v.isGrouped) return v
+      return { ...v, ...next, folder: null, limit: PAGE }
+    })
+    appliedPrefs = json
+  } catch {
+    // 读不到就下一次再试
+  }
+}
+
+// 限额是整个账号的，但引擎给每个对话的只是它自己上一次请求时的读数：
+// 闲着的对话会一直拿着旧数字。所以大家把读数汇到 $.store 里，每个对话都显示汇总后最新的那一份。
+const cleanLimits = (list: unknown): Limit[] =>
+  (Array.isArray(list) ? list : [])
+    .filter(l => l && typeof l.kind === 'string' && isNum(l.percentUsed))
+    .slice(0, 8)
+    .map(l => ({
+      kind: clean(String(l.kind).slice(0, 40)),
+      percentUsed: l.percentUsed,
+      ...(typeof l.resetsAt === 'string' && !Number.isNaN(Date.parse(l.resetsAt)) ? { resetsAt: l.resetsAt } : {}),
+    }))
+
+// 两份读数哪份更新？不看谁后写的（闲着的对话重载后也会把旧读数再报一遍），看读数本身：
+// 同一个窗口里用量只增不减，百分比高的更新；重置时间更晚的是新一轮窗口，以它为准。
+// 这只对带着重置时间的读数成立。没带重置时间的分不出新旧，不参与汇总、也不进存档（见 shareLimits）。
+const limitRank = (kind: string) => (kind.startsWith('five_hour') ? 0 : kind.startsWith('seven_day') ? 1 : 2)
+const byLimitOrder = (x: Limit, y: Limit) =>
+  limitRank(x.kind) - limitRank(y.kind) || (x.kind < y.kind ? -1 : x.kind > y.kind ? 1 : 0)
+const resetsOf = (l: Limit) => (l.resetsAt ? Date.parse(l.resetsAt) : NaN)
+const mergeLimits = (a: Limit[], b: Limit[], now: number): Limit[] => {
+  const out = new Map<string, Limit>()
+  for (const l of [...a, ...b]) {
+    const resets = resetsOf(l)
+    // 没带重置时间的不要；过期一周以上的窗口也不再留着（比如套餐换了、这种窗口不再有）
+    if (!(resets >= now - 7 * DAY)) continue
+    const cur = out.get(l.kind)
+    if (!cur) {
+      out.set(l.kind, l)
+      continue
+    }
+    const curResets = resetsOf(cur)
+    // 重置时间相差不到 5 分钟算同一个窗口
+    const isSameWindow = Math.abs(resets - curResets) < 300_000
+    if (isSameWindow ? l.percentUsed > cur.percentUsed : resets > curResets) out.set(l.kind, l)
+  }
+  return [...out.values()].sort(byLimitOrder)
+}
+
+// 把这个对话手里的读数和存档里的汇总一下：汇总结果比存档新就写回去，然后显示汇总结果
+async function shareLimits($: EngineInterface) {
+  try {
+    const now = await $.clock.now()
+    const stored = await $.store.get('limits')
+    const shared = cleanLimits(stored && typeof stored === 'object' ? (stored as { list?: unknown }).list : [])
+    const mine = [...ownLimits, ...planLimits]
+    const merged = mergeLimits(shared, mine, now)
+    if (merged.length > 0 && JSON.stringify(merged) !== JSON.stringify(shared)) {
+      await $.store.set('limits', { at: now, list: merged })
+    }
+    // 没带重置时间的读数只在这个对话里顶一下：某种窗口没有还在走的带时间读数时，显示自己手里最近的那份。
+    // 它会跟着来源随时更新（能降下去），不会像汇总那样只升不降地卡住
+    const shown = [...merged]
+    for (const l of mine) {
+      if (l.resetsAt) continue
+      const at = shown.findIndex(x => x.kind === l.kind)
+      if (at < 0) shown.push(l)
+      else if (!(resetsOf(shown[at]!) > now)) shown[at] = l
+    }
+    shown.sort(byLimitOrder)
+    const json = JSON.stringify(shown)
+    // 什么都没有时保留现有显示；和已显示的一样时不白写状态
+    if (shown.length === 0 || json === shownLimits) return
+    shownLimits = json
+    await update($, limitsA, () => shown)
+  } catch {
+    // 读写不了就下一次再试
+  }
+}
+
+// 引擎只把“全部模型”的窗口报给 mod，按模型的每周窗口（比如你最常用的那个模型）它不给。
+// app 用量页的数据来自 Anthropic 自己的一个接口，这里用引擎代持的登录凭证去问同一个接口：
+// 凭证本身 mod 看不到，引擎只肯把它发给 Anthropic 自家的域名。
+// 所有对话合起来最多每 3 分钟问一次，结果汇进共享的限额读数。
+const PLAN_URL = 'https://api.anthropic.com/api/oauth/usage'
+const PLAN_EVERY_MS = 3 * 60 * 1000
+async function fetchPlan($: EngineInterface) {
+  try {
+    const now = await $.clock.now()
+    if (now - planTriedAt < PLAN_EVERY_MS) return
+    const last = await $.store.get('planAt')
+    if (isNum(last) && last <= now && now - last < PLAN_EVERY_MS) {
+      planTriedAt = last
+      return
+    }
+    planTriedAt = now
+    // 先占位，别的对话这 3 分钟里就不会再去问
+    await $.store.set('planAt', now)
+    const auth = await $.session.authorize()
+    if (!auth?.handle) return
+    const res = await $.http.fetch(PLAN_URL, { auth: auth.handle, headers: { 'anthropic-beta': 'oauth-2025-04-20' } })
+    if (!res.ok) return
+    const body: unknown = JSON.parse(res.text)
+    if (!body || typeof body !== 'object') return
+    const list: unknown[] = []
+    for (const kind of Object.keys(body)) {
+      const w = (body as Record<string, any>)[kind]
+      if (!kind.startsWith('five_hour') && !kind.startsWith('seven_day')) continue
+      if (!w || typeof w !== 'object' || !isNum(w.utilization)) continue
+      list.push({ kind, percentUsed: Math.round(w.utilization * 10) / 10, resetsAt: w.resets_at })
+    }
+    // 按模型（或按用途）的窗口在 limits 列表里：
+    // { kind: 'weekly_scoped', group: 'weekly', percent, resets_at, scope: { model: { display_name } } }
+    const items = (body as { limits?: unknown }).limits
+    for (const it of Array.isArray(items) ? items : []) {
+      if (!it || typeof it !== 'object' || !isNum(it.percent)) continue
+      const base = it.group === 'weekly' ? 'seven_day' : it.group === 'session' || it.group === 'five_hour' ? 'five_hour' : ''
+      if (!base) continue
+      const scope = it.scope && typeof it.scope === 'object' ? it.scope : null
+      const name = typeof scope?.model?.display_name === 'string' ? scope.model.display_name : typeof scope?.surface === 'string' ? scope.surface : ''
+      // 没有范围的那个就是“全部模型”的窗口；有范围的在种类后面带上名字
+      list.push({ kind: name ? `${base}_${name}` : base, percentUsed: it.percent, resetsAt: it.resets_at })
+    }
+    // 之前排查用的临时记录，清掉
+    if (!hasCleanedDebug) {
+      hasCleanedDebug = true
+      await $.store.delete('planDebug')
+      await $.store.delete('planShape')
+    }
+    planLimits = cleanLimits(list)
+    if (planLimits.length > 0) await shareLimits($)
+  } catch {
+    // 问不到就用引擎报的那一个窗口，下次再试
+  }
+}
+
+// 引擎报来一份读数：和上次报的不一样才需要重新汇总
+async function noteLimits($: EngineInterface, list: unknown) {
+  const mine = cleanLimits(list)
+  const json = JSON.stringify(mine)
+  if (json === ownLimitsSeen) return
+  ownLimitsSeen = json
+  ownLimits = mine
+  await shareLimits($)
+}
+
+// ───────── 画图用的小零件 ─────────
+// 细线进度条：前 filled 格着色，其余变暗
+const lineMeter = (Text: any, percent: number, color: string, cells: number) => {
+  const p = Number.isFinite(percent) ? percent : 0
+  const filled = Math.max(p >= 1 ? 1 : 0, Math.min(cells, Math.round((p / 100) * cells)))
+  return (
+    <Text mono>
+      <Text color={color}>{'━'.repeat(filled)}</Text>
+      <Text dimColor>{'━'.repeat(cells - filled)}</Text>
+    </Text>
+  )
+}
+
+// 份额条：一条线按各部分费用占比分段着色。
+// 先各取整数格，剩下的格子给小数部分最大的几段；有金额的段至少占一格（从最宽的那段匀）
+const shareCells = (parts: Share[], total: number, cells: number) => {
+  const raw = parts.map(p => (Math.max(0, p.usd) / total) * cells)
+  const w = raw.map(x => Math.floor(x))
+  let left = cells - w.reduce((n, x) => n + x, 0)
+  const byRemainder = raw.map((x, i) => [x - Math.floor(x), i] as const).sort((a, b) => b[0] - a[0])
+  for (const [, i] of byRemainder) {
+    if (left <= 0) break
+    w[i] = (w[i] ?? 0) + 1
+    left -= 1
+  }
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] !== 0 || !((parts[i]?.usd ?? 0) > 0)) continue
+    const widest = w.indexOf(Math.max(...w))
+    if ((w[widest] ?? 0) <= 1) break
+    w[widest] = (w[widest] ?? 0) - 1
+    w[i] = 1
+  }
+  return w
+}
+const shareBar = (Text: any, parts: Share[], total: number, cells: number) => {
+  const w = shareCells(parts, total, cells)
+  return (
+    <Text mono>
+      {parts.map((p, i) => (
+        <Text key={`bar-${i}`} color={segColor(p.label, i)}>
+          {'━'.repeat(w[i] ?? 0)}
+        </Text>
+      ))}
+    </Text>
+  )
+}
+
+// 顶部的合计格：金额靠字号突出，不套用单个对话的红黄绿阈值（合计几乎总会超过阈值）；
+// 下面一行写这段时间里有几个对话在花钱，比一个巨大的 token 数有用
+const statTile = (Box: any, Text: any, key: string, label: string, usd: number, count: number) => (
+  <Box key={key} flexDirection="column" flexGrow={1} borderStyle="round" borderDimColor paddingX={1}>
+    <Text dimColor size="footnote">
+      {label}
+    </Text>
+    <Text size="heading" weight="semibold" tabular>
+      ≈{fmtUsd(usd)}
+    </Text>
+    <Text dimColor size="footnote">
+      {count} 个对话
+    </Text>
+  </Box>
+)
+
+// 详情里的一列 token：上面是名字，下面是数
+const tokenCol = (Box: any, Text: any, label: string, n: number) => (
+  <Box key={label} flexDirection="column" flexGrow={1}>
+    <Text dimColor size="footnote">
+      {label}
+    </Text>
+    <Text size="footnote" tabular>
+      {fmtTok(n)}
+    </Text>
+  </Box>
+)
+
+// 展开后的详情：这个面板的重心是钱，第一行就是醒目的整场合计，
+// 下面才是所在文件夹、token 和各“模型 · effort”份额。每行都控制在窄面板一行以内
+const sessionDetail = (Box: any, Text: any, r: Row, now: number, cells: number, isTerminal: boolean) => {
+  const parts = r.parts ?? []
+  const total = parts.reduce((n, p) => n + p.usd, 0) || 1
+  const border = r.isSelf ? { borderColor: 'claude' } : { borderDimColor: true }
+  const age = r.isGone ? '已删除' : fmtAgo(now - r.lastAt)
+  // 份额那几行是小号字。终端里一个字符就是一格，量得准；桌面端的小号字比估宽用的正文字号窄，
+  // 实际放得下的比估出来的多，所以放宽一些，只在明显放不下时才动手
+  const small = (s: string) => widthOf(s, isTerminal) * (isTerminal ? 1 : 0.86)
+  const partRoom = cells * (isTerminal ? 1 : 1.12) - small('● ') - 1
+  const partRow = (p: Share) => {
+    const usd = fmtUsd(p.usd)
+    const full = `${fmtPct((p.usd / total) * 100)}% · ${usd}`
+    // 放不下时先省掉占比（上面的份额条已经画出来了），金额留着；还放不下才截短名字
+    const figure = small(p.label) + small(full) <= partRoom ? full : usd
+    const room = partRoom - small(figure)
+    const label = small(p.label) <= room ? p.label : clip(p.label, Math.max(4, room / (isTerminal ? 1 : 0.86)), isTerminal)
+    return { label, figure }
+  }
+  return (
+    <Box flexDirection="column" borderStyle="round" paddingX={1} {...border}>
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        <Text weight="semibold">整场合计</Text>
+        <Text size="heading" weight="semibold" tabular color={costColor(r.usd.all)}>
+          ≈{fmtUsd(r.usd.all)}
+        </Text>
+      </Box>
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        <Text dimColor size="footnote">
+          {clip(r.folder, cells - 1 - widthOf(age, isTerminal), isTerminal)}
+        </Text>
+        <Text dimColor size="footnote">
+          {age}
+        </Text>
+      </Box>
+      <Box flexDirection="row" gap={1}>
+        {tokenCol(Box, Text, '输出', r.output)}
+        {tokenCol(Box, Text, '输入', r.input)}
+        {tokenCol(Box, Text, '缓存读', r.cacheRead)}
+      </Box>
+      {r.sides > 0 ? (
+        <Text dimColor size="footnote">
+          含 {r.sides} 个旁支提问
+        </Text>
+      ) : null}
+      {parts.length > 0 ? shareBar(Text, parts, total, cells) : null}
+      {parts.map((p, i) => {
+        const { label, figure } = partRow(p)
+        return (
+          <Box key={`part-${i}`} flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text size="footnote">
+              <Text color={segColor(p.label, i)}>● </Text>
+              {label}
+            </Text>
+            <Text size="footnote" dimColor tabular>
+              {figure}
+            </Text>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    // 定时器里的活都自己兜住错误：一次失败不该让定时器停掉
+    const tick = async () => {
+      try {
+        const t = await $.clock.now()
+        knownNow = t
+        await update($, nowA, () => t)
+        // 过了零点，“今日”就该换一天
+        if (scannedDay !== '' && dayKey(t) !== scannedDay) void scan($)
+      } catch {
+        // 下一次再试
+      }
+    }
+    const refresh = async () => {
+      try {
+        const u = await $.session.usage()
+        const usd = u.cost?.usd ?? null
+        if ((await read($, costA)) !== usd) await update($, costA, () => usd)
+        await noteLimits($, u.rateLimits)
+        await fetchPlan($)
+        // 本对话的费用动了（长回合进行中）：让面板和这一行跟上
+        if (usd !== null && scannedLive >= 0 && Math.abs(usd - scannedLive) >= 0.01) void scan($)
+      } catch {
+        // 下一次再试
+      }
+    }
+    // 每 5 秒和全局设置对一次：面板开关、别的对话发布的限额读数、面板开着时的范围/排序/分组
+    const sync = async () => {
+      try {
+        // /clear 和进程内的 /resume 会换一个对话（可能还清空 $.state），却不重新触发 session.start：
+        // 发现状态被清空了、或者记录文件换了，就重新填一遍
+        const transcript = String((await $.session.info()).transcriptPath ?? '')
+        const isSwitched = scannedTranscript !== null && transcript !== scannedTranscript
+        if (isSwitched || (await read($, nowA)) === 0) {
+          appliedPrefs = ''
+          ownLimitsSeen = ''
+          shownLimits = ''
+          if (isSwitched) await update($, tokensA, () => ({ input: 0, output: 0 }))
+          await tick()
+          await refresh()
+          void scan($)
+        }
+      } catch {
+        // 下一次再试
+      }
+      await syncPane($)
+      await shareLimits($)
+      if (paneMode === 'full' || paneMode === 'mini') await syncPrefs($)
+    }
+
+    await tick()
+    await refresh()
+    // 每 30 秒刷新倒计时，每 60 秒重新读取用量
+    $.clock.every(30_000, () => void tick())
+    $.clock.every(60_000, () => void refresh())
+
+    try {
+      await $.command.register({
+        name: 'usage-all',
+        description: '打开或关闭各对话用量面板，对所有对话生效（加 mini 以小组件形式打开）',
+        argumentHint: '[mini]',
+      })
+    } catch {
+      // 命令没注册上不影响其余部分
+    }
+    void sync()
+    $.clock.every(5_000, () => void sync())
+    // 各对话统计启动时扫一次，之后每 2 分钟增量刷新
+    void scan($)
+    $.clock.every(120_000, () => void scan($))
+    return next(e)
+  })
+
+  // 界面刚接上时马上对一次面板开关
+  on('session.attach', ($, e, next) => {
+    void syncPane($)
+    return next(e)
+  })
+
+  // 用 ✕ 关掉面板等于全局关闭，否则它 5 秒后又会被打开。
+  // 这个钩子只是旁听，不拦任何关闭：自己出了错也照常放行
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') {
+      paneMode = 'off'
+      // 这次没写成的话，定时同步会补写，补写成功之前不会把面板开回来
+      isOffPending = true
+      try {
+        await $.store.set('pane', 'off')
+        isOffPending = false
+      } catch {
+        // 留给定时同步
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // 引擎推送：每回合结束、或限额变化 ≥1 个百分点时
+  on('session.measure', async ($, e, next) => {
+    try {
+      const usd = e.cost?.usd
+      if (typeof usd === 'number') await update($, costA, () => usd)
+      await noteLimits($, e.rateLimits)
+      const t = await $.clock.now()
+      await update($, nowA, () => t)
+    } catch {
+      // 显示晚一步更新而已
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    try {
+      // 兜底用的累计：磁盘记录还没读到本对话时显示它
+      const u = e.usage
+      if (u) {
+        await update($, tokensA, t => ({
+          input: t.input + u.input_tokens + u.cache_creation_input_tokens,
+          output: t.output + u.output_tokens,
+        }))
+      }
+    } catch {
+      // 兜底数字而已
+    }
+    // 主对话每回合结束后刷新统计
+    if (!e.agentId) void scan($)
+    return next(e)
+  })
+
+  // 输入框上方那一行
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+
+    const limits = await read($, limitsA)
+    const counted = await read($, tokensA)
+    const liveUsd = await read($, costA)
+    const self = (await read($, rowsA)).find(r => r.isSelf)
+    const sum = await read($, summaryA)
+    const now = (await read($, nowA)) || (await $.clock.now())
+    // 本对话的数字和面板里那一行取自同一轮扫描；还没扫到时先用引擎的实时数字
+    const output = self ? self.output : counted.output
+    // 分叉出来的对话接着父对话的账本记：还没扫到自己那一行时，实时数字里要扣掉父对话已经记到的部分
+    const usd = self ? self.usd.all : liveUsd === null ? null : Math.max(0, liveUsd - (sum.base || 0))
+
+    // 还没有任何限额读数：对话一次请求都没发过时才说“在等”；已经有用量了还是没有，
+    // 那就是这种登录方式（API 密钥、网关）根本没有限额窗口，不用一直挂着这句话
+    const isWaiting =
+      limits.length === 0 && !self && !((liveUsd ?? 0) > 0) && counted.input + counted.output === 0
+
+    return (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+        {isWaiting ? <Text dimColor>限额：等待首次响应…</Text> : null}
+        {limits.map((l, i) =>
+          // 过了重置时间的窗口：旧百分比已经不作数，等下一次请求带回新读数
+          l.resetsAt && Date.parse(l.resetsAt) <= now ? (
+            <Text key={`${l.kind}-${i}`}>
+              <Text dimColor>{limitLabel(l.kind)} </Text>
+              {lineMeter(Text, 0, 'inactive', 8)}
+              <Text dimColor> 已重置</Text>
+            </Text>
+          ) : (
+            <Text key={`${l.kind}-${i}`}>
+              <Text dimColor>{limitLabel(l.kind)} </Text>
+              {lineMeter(Text, l.percentUsed, limitColor(l.percentUsed), 8)}
+              <Text color={limitColor(l.percentUsed)} weight="semibold" tabular>
+                {' '}
+                {fmtPct(l.percentUsed)}%
+              </Text>
+              {l.resetsAt ? <Text dimColor> ↻ {fmtLeft(l.resetsAt, now)}</Text> : null}
+            </Text>
+          ),
+        )}
+        {/* 这一行除了限额，要看的就是本对话一共花了多少：加粗、按金额上色。今日合计只是顺带一提，用暗色 */}
+        <Text>
+          <Text dimColor>本对话 </Text>
+          {usd !== null ? (
+            <Text weight="semibold" tabular color={costColor(usd)}>
+              ≈{fmtUsd(usd)}
+            </Text>
+          ) : null}
+          <Text dimColor> · 输出 {fmtTok(output)}</Text>
+        </Text>
+        {sum.usd.today > 0 ? (
+          <Text dimColor tabular>
+            今日 ≈{fmtUsd(sum.usd.today)}
+          </Text>
+        ) : null}
+      </Box>
+    )
+  })
+
+  on('command.run', { command: 'usage-all' }, async ($, e) => {
+    const isMini = e.args.trim() === 'mini'
+    const current = await $.store.get('pane')
+    const mode = isMini ? (current === 'mini' ? 'off' : 'mini') : current === 'full' ? 'off' : 'full'
+    isOffPending = false
+    await $.store.set('pane', mode)
+    await syncPane($)
+    if (mode !== 'off') await syncPrefs($)
+    // 用户主动来看：这一轮把所有项目目录都列一遍
+    isSweepWanted = true
+    void scan($)
+
+    return {
+      // 这句回执只给人看，不要进模型的上下文
+      isTextDisplayOnly: true,
+      text:
+        mode === 'off'
+          ? '已关闭对话用量面板，其他对话几秒内同步关闭。'
+          : mode === 'mini'
+            ? '已以小组件形式打开，其他对话几秒内同步。'
+            : '已打开对话用量面板，其他对话几秒内同步；再输入一次 /usage-all 关闭。',
+    }
+  })
+
+  // 各对话用量面板
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const rows = await read($, rowsA)
+    const sum = await read($, summaryA)
+    const view = await read($, viewA)
+    const now = (await read($, nowA)) || (await $.clock.now())
+    const isTerminal = e.surface === 'terminal'
+    // 按钮按下时才算：change 拿到的是当下的视图，不是这一帧画出来时的那份，
+    // 所以连按两下“其余”会多出两页，而不是一页
+    const applyView = async (change: (v: View) => Partial<View>) => {
+      const patch = change(await read($, viewA))
+      if (!('range' in patch || 'sort' in patch || 'isGrouped' in patch)) {
+        await update($, viewA, v => ({ ...v, ...change(v) }))
+        return
+      }
+      // 范围、排序、分组是全局的。以存档里现有的为底、只改这次按的那一项：
+      // 这边画面上的另外两项可能是旧的，不能拿它们去盖别的对话刚改的
+      let shared: Partial<View> = {}
+      let storedJson: string | undefined
+      try {
+        const raw = await $.store.get('prefs')
+        storedJson = JSON.stringify(raw)
+        const stored = prefsOf(raw)
+        const cur = await read($, viewA)
+        const prefs = {
+          range: patch.range ?? stored.range ?? cur.range,
+          sort: patch.sort ?? stored.sort ?? cur.sort,
+          isGrouped: patch.isGrouped ?? stored.isGrouped ?? cur.isGrouped,
+        }
+        // 先记下“这份设置我已经应用了”再去写，定时同步读到它时才不会把文件夹和页数重置
+        appliedPrefs = JSON.stringify(prefs)
+        await $.store.set('prefs', prefs)
+        shared = prefs
+      } catch {
+        // 存不进去就只改这一个对话的显示。存档里还是原来那份：把记号改回去，
+        // 定时同步才不会把它当成别的对话新改的设置、5 秒后又把这次按的盖回去
+        if (storedJson !== undefined) appliedPrefs = storedJson
+      }
+      await update($, viewA, v => {
+        const n = { ...v, ...patch, ...shared }
+        // 分组方式不是这次按的、却跟着存档变了（别的对话刚改的）：点进去的文件夹和页数也要跟着清掉
+        return n.isGrouped === v.isGrouped || 'isGrouped' in patch ? n : { ...n, folder: null, limit: PAGE }
+      })
+    }
+    // 一下一下排着队处理：上一下的存档还没写完时再按，后一下拿到的才是前一下改过的结果
+    // （连按两下排序要切换两次；紧接着按排序和分组，两个都要生效）
+    const setView = (change: (v: View) => Partial<View>) => {
+      const run = viewQueue.then(() => applyView(change))
+      viewQueue = run.catch(() => {})
+      return run
+    }
+
+    // 小组件：只画一眼能看完的内容
+    if (e.props.placement === 'widget') {
+      const top = rows.filter(r => r.usd.today >= 0.005).sort((a, b) => b.usd.today - a.usd.today)
+      return (
+        <Box flexDirection="column">
+          <Text>
+            <Text dimColor>今日 </Text>
+            <Text weight="semibold" color={costColor(sum.usd.today)}>
+              ≈{fmtUsd(sum.usd.today)}
+            </Text>
+          </Text>
+          {top.slice(0, 4).map(r => (
+            <Text key={r.id}>
+              <Text dimColor={!r.isSelf}>{clip(r.title, 14, isTerminal)} </Text>
+              <Text color={costColor(r.usd.today)}>≈{fmtUsd(r.usd.today)}</Text>
+            </Text>
+          ))}
+          {top.length > 4 ? <Text dimColor>… 另有 {top.length - 4} 个</Text> : null}
+        </Box>
+      )
+    }
+
+    // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
+    const body = Math.max(20, e.props.bodyColumns ?? 30)
+    const cells = Math.max(12, Math.min(60, body - 4))
+    // 一行 = 标题按钮 + 至少 1 格间距 + 右边的金额。标题能占多宽，按这一行实际的金额和标记来算
+    const roomFor = (amount: string, around: string) =>
+      body - 1.5 - amountWidth(amount, isTerminal) - widthOf(around, isTerminal)
+    // 标题万一还是估宽了：让标题那一格可以被压缩、超出的部分裁掉，金额那一格不许被挤走
+    const squeezable = { flexShrink: 1, minWidth: 0, overflow: 'hidden' } as const
+    const range = view.range
+    const rangeLabel = RANGES.find(r => r[0] === range)?.[1] ?? ''
+    // 这个时间范围里有用量的对话；当前对话总是列出
+    const active = rows.filter(r => r.usd[range] >= 0.005 || r.isSelf)
+    const bySort = (a: Row, b: Row) => (view.sort === 'cost' ? b.usd[range] - a.usd[range] : b.lastAt - a.lastAt)
+
+    // 按文件夹汇总
+    const folderMap = new Map<string, { count: number; usd: number; lastAt: number }>()
+    for (const r of active) {
+      const f = folderMap.get(r.folder) ?? { count: 0, usd: 0, lastAt: 0 }
+      f.count += 1
+      f.usd += r.usd[range]
+      f.lastAt = Math.max(f.lastAt, r.lastAt)
+      folderMap.set(r.folder, f)
+    }
+    const folders = [...folderMap]
+      .map(([name, f]) => ({ name, ...f }))
+      .sort((a, b) => (view.sort === 'cost' ? b.usd - a.usd : b.lastAt - a.lastAt))
+
+    // 点进去的文件夹只在分组视图里作数：不分组时不管状态里留着什么，都列全部对话
+    const folder = view.isGrouped ? view.folder : null
+    const isFolderList = view.isGrouped && folder === null
+    const list = (folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort)
+    const shown = list.slice(0, view.limit)
+    const rest = list.slice(view.limit)
+    const restUsd = rest.reduce((n, r) => n + r.usd[range], 0)
+    // 超出列表上限、只计入合计的更早对话；点进某个文件夹时不显示这一行
+    const unlisted = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" gap={1}>
+          {statTile(Box, Text, 'today', '今日', sum.usd.today, rows.filter(r => r.usd.today >= 0.005).length)}
+          {statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
+        </Box>
+
+        {/* 控制区用无边框的文字按钮，四个范围能排在窄面板的一行里 */}
+        <Box flexDirection="column">
+          <Box flexDirection="row" gap={2}>
+            {RANGES.map(([key, label]) =>
+              range === key ? (
+                <Button key={`range-${key}`} plain onPress={() => setView(() => ({ range: key, limit: PAGE }))}>
+                  <Text weight="semibold" color="claude" underline>
+                    {label}
+                  </Text>
+                </Button>
+              ) : (
+                <Button
+                  key={`range-${key}`}
+                  plain
+                  dimColor
+                  label={label}
+                  onPress={() => setView(() => ({ range: key, limit: PAGE }))}
+                />
+              ),
+            )}
+          </Box>
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Button
+              key="sort"
+              plain
+              dimColor
+              label={view.sort === 'cost' ? '⇅ 按费用' : '⇅ 按最近'}
+              onPress={() => setView(v => ({ sort: v.sort === 'cost' ? 'recent' : 'cost' }))}
+            />
+            <Button
+              key="group"
+              plain
+              dimColor
+              label={view.isGrouped ? '▤ 按文件夹' : '▤ 不分组'}
+              onPress={() => setView(v => ({ isGrouped: !v.isGrouped, folder: null, limit: PAGE }))}
+            />
+          </Box>
+        </Box>
+
+        {/* 今日和 7 天的合计上面两格已经有了，只有更长的范围才另起一行 */}
+        {range === 'month' || range === 'all' ? (
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text dimColor size="footnote">
+              {rangeLabel}
+            </Text>
+            <Text weight="semibold" tabular>
+              ≈{fmtUsd(sum.usd[range])}
+            </Text>
+          </Box>
+        ) : null}
+
+        {/* 一轮扫完、没有排队的文件了还是空的，那就是真的没有，不是还在读 */}
+        {rows.length === 0 && !sum.failed ? (
+          <Text dimColor>{sum.scannedAt > 0 && sum.pending === 0 ? '暂无用量记录' : '正在读取对话记录…'}</Text>
+        ) : null}
+        {sum.failed ? <Text color="warning">读取对话记录出错，稍后会自动重试</Text> : null}
+
+        {isFolderList
+          ? folders.map(f => (
+              <Box key={`folder-${f.name}`} flexDirection="row" justifyContent="space-between" gap={1}>
+                <Box {...squeezable}>
+                  <Button
+                    key={`open-${f.name}`}
+                    plain
+                    label={`▸ ${clip(f.name, roomFor(`≈${fmtUsd(f.usd)}`, `▸  · ${f.count} 个`), isTerminal)} · ${f.count} 个`}
+                    onPress={() => setView(() => ({ folder: f.name, limit: PAGE }))}
+                  />
+                </Box>
+                <Box flexShrink={0}>
+                  <Text weight="semibold" tabular color={costColor(f.usd)}>
+                    ≈{fmtUsd(f.usd)}
+                  </Text>
+                </Box>
+              </Box>
+            ))
+          : null}
+
+        {!isFolderList && folder !== null ? (
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Button key="back" plain label="← 全部文件夹" onPress={() => setView(() => ({ folder: null, limit: PAGE }))} />
+            <Text dimColor>{clip(folder, body - 14, isTerminal)}</Text>
+          </Box>
+        ) : null}
+
+        {!isFolderList
+          ? shown.map(r => {
+              const isOpen = view.expanded === r.id || (view.expanded === 'self' && r.isSelf)
+              const tag = r.isGone ? ' · 已删除' : ''
+              const arrow = isOpen ? '▾ ' : '▸ '
+              const name = clip(r.title, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`), isTerminal) + tag
+              return (
+                <Box key={`row-${r.id}`} flexDirection="column">
+                  <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                    <Box {...squeezable}>
+                      {/* 当前对话不另写“当前”两个字（窄面板里太占地方），箭头用强调色标出来 */}
+                      <Button
+                        key={`toggle-${r.id}`}
+                        plain
+                        onPress={() =>
+                          setView(v => ({
+                            expanded: v.expanded === r.id || (v.expanded === 'self' && r.isSelf) ? null : r.id,
+                          }))
+                        }
+                      >
+                        {r.isSelf ? <Text color="claude">{arrow}</Text> : arrow}
+                        {name}
+                      </Button>
+                    </Box>
+                    <Box flexShrink={0}>
+                      <Text weight="semibold" tabular color={costColor(r.usd[range])}>
+                        ≈{fmtUsd(r.usd[range])}
+                      </Text>
+                    </Box>
+                  </Box>
+                  {isOpen
+                    ? sessionDetail(Box, Text, r, now, cells, isTerminal)
+                    : null}
+                </Box>
+              )
+            })
+          : null}
+
+        {!isFolderList && rest.length > 0 ? (
+          <Button
+            key="more"
+            plain
+            dimColor
+            label={`＋ 其余 ${rest.length} 个 · ≈${fmtUsd(restUsd)}`}
+            onPress={() => setView(v => ({ limit: v.limit + PAGE }))}
+          />
+        ) : null}
+
+        {unlisted >= 0.01 ? (
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text dimColor size="footnote">
+              未列出的更早对话
+            </Text>
+            <Text dimColor size="footnote" tabular>
+              ≈{fmtUsd(unlisted)}
+            </Text>
+          </Box>
+        ) : null}
+        {sum.since > 0 ? (
+          <Text dimColor size="footnote">
+            存档已满，只统计 {dayKey(sum.since)} 之后的对话
+          </Text>
+        ) : null}
+        {sum.pending > 0 ? (
+          <Text dimColor size="footnote">
+            还有 {sum.pending} 个记录文件在排队读取
+          </Text>
+        ) : null}
+      </Box>
+    )
+  })
+}

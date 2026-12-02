@@ -1,0 +1,6 @@
+# 引擎自动生成的类型声明，每台机器、每个版本不同
+.claude-plugin/types/
+# 只用于本机核对的真实数据（tools/make_real_fixture.py 生成）
+tests/real.fixture.ts
+tests/real.test.tsx
+__pycache__/

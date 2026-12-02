@@ -1,0 +1,65 @@
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+export type Tokens = { input: number; output: number }
+/** 一个对话里某个“模型 · effort”组合（或后台请求）占的估算费用 */
+export type Share = { label: string; usd: number }
+export type Range = 'today' | 'week' | 'month' | 'all'
+/** 同一个量在四个时间范围里的值 */
+export type Amounts = { today: number; week: number; month: number; all: number }
+export type Row = {
+  id: string
+  title: string
+  /** 对话所在文件夹的名字，和 app 左侧边栏的分组一致 */
+  folder: string
+  lastAt: number
+  isSelf: boolean
+  /** 对话记录文件已不在磁盘上（对话被删除），数字来自之前存下的摘要 */
+  isGone: boolean
+  /** 未命中缓存的输入 + 写入缓存的输入 */
+  input: number
+  /** 从缓存读取的输入（每次请求都会重读上下文，所以累计值很大） */
+  cacheRead: number
+  output: number
+  usd: Amounts
+  parts: Share[]
+  /** 并进这一行的旁支提问有几个 */
+  sides: number
+}
+export type Summary = {
+  usd: Amounts
+  tok: Amounts
+  /** 还没读完、排在后面几轮扫描里的记录文件数 */
+  pending: number
+  /** 存档放不下时，只统计这个时间点以后动过的对话；0 表示没有收紧 */
+  since: number
+  /** 最近一轮扫描出错了 */
+  failed: boolean
+  /** 最近一轮扫描是什么时候完成的；0 表示这个对话里还没扫完过一轮 */
+  scannedAt: number
+  /** 本对话是分叉出来的、还没退出过时：实时总账里属于父对话的那部分金额；否则是 0 */
+  base: number
+}
+export type View = {
+  range: Range
+  sort: 'cost' | 'recent'
+  isGrouped: boolean
+  /** 分组视图里点进去的文件夹；null 表示没点进去 */
+  folder: string | null
+  /** 展开详情的对话 id；'self' 表示当前对话；null 表示都收起 */
+  expanded: string | null
+  limit: number
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'usage-bar': {
+      limits: Limit[]
+      tokens: Tokens
+      costUsd: number | null
+      now: number
+      // 这三个的 atom 带 shape 标签，契约里要包一层 Shaped
+      rows: Shaped<Row[]>
+      summary: Shaped<Summary>
+      view: Shaped<View>
+    }
+  }
+}
