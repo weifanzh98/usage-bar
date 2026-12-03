@@ -1877,7 +1877,7 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
           shareBar(Text, parts, total, cells)
         )
       ) : null}
-      {/* 份额：占一成以上的是主角，名字和金额用正常亮度、占比暗一些；零碎的几项整行变暗 */}
+      {/* 份额：占一成以上的是主角，名字和金额正常亮度、占比白色加粗；零碎的几项整行变暗 */}
       {parts.map((p, i) => {
         const { label, figure } = partRow(p)
         const isMinor = p.usd / total < 0.1
@@ -1891,7 +1891,21 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
               {label}
             </Text>
             <Text size="footnote" tabular>
-              {pct ? <Text dimColor>{pct}</Text> : null}
+              {/* 主角行的占比白色加粗；零碎项的占比和整行一样暗 */}
+              {pct ? (
+                isMinor ? (
+                  <Text dimColor>{pct}</Text>
+                ) : (
+                  [
+                    <Text key="p" weight="semibold">
+                      {pct.slice(0, -3)}
+                    </Text>,
+                    <Text key="s" dimColor>
+                      {' · '}
+                    </Text>,
+                  ]
+                )
+              ) : null}
               <Text dimColor={isMinor}>{usd}</Text>
             </Text>
           </Box>
