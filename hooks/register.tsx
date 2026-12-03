@@ -1786,7 +1786,7 @@ const tokenCol = (Box: any, Text: any, label: string, n: number) => (
   </Box>
 )
 
-// 展开后的详情：这个面板的重心是钱，第一行就是醒目的整场合计，
+// 展开后的详情：这个面板的重心是钱，第一行右边就是醒目的整场合计，
 // 下面才是所在文件夹、token 和各“模型 · effort”份额。每行都控制在窄面板一行以内
 const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells: number, isTerminal: boolean, perPct: number | null) => {
   const parts = r.parts ?? []
@@ -1794,6 +1794,10 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
   const border = r.isSelf ? { borderColor: 'claude' } : { borderDimColor: true }
   const age = r.isGone ? '已删除' : fmtAgo(now - r.lastAt)
   const quota = perPct ? `周额度 ${fmtPct(r.usd.all / perPct)}%` : ''
+  const quotaColor = perPct ? spendColor(r.usd.all, perPct) : undefined
+  const amount = `≈${fmtUsd(r.usd.all)}`
+  // 第一行右边“合计金额”是小号字；文件夹放不下 4 格就不写
+  const folderRoom = cells - 1 - widthOf(`合计${amount}`, isTerminal) * (isTerminal ? 1 : 0.86)
   // 份额那几行是小号字。终端里一个字符就是一格，量得准；桌面端的小号字比估宽用的正文字号窄，
   // 实际放得下的比估出来的多，所以放宽一些，只在明显放不下时才动手
   const small = (s: string) => widthOf(s, isTerminal) * (isTerminal ? 1 : 0.86)
@@ -1809,29 +1813,33 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
   }
   return (
     <Box flexDirection="column" borderStyle="round" paddingX={1} paddingY="sm" {...border}>
-      <Box flexDirection="row" justifyContent="space-between" gap={1}>
-        {/* 累计的金额几乎总是很大，不再用红黄绿；小字写它一共相当于多少周额度 */}
-        <Text dimColor size="footnote">
-          整场合计
-        </Text>
-        <Text size="heading" weight="semibold" tabular>
-          ≈{fmtUsd(r.usd.all)}
-        </Text>
+      {/* 第一行：左边文件夹（加粗），右边小字“合计 金额”，金额和周额度同一套颜色 */}
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+        <Text weight="semibold">{folderRoom >= 4 ? clip(r.folder, folderRoom, isTerminal) : ''}</Text>
+        {/* “合计金额”是一段字，紧挨着，颜色一起跟着周额度变 */}
+        {quotaColor ? (
+          <Text size="caption" color={quotaColor} tabular>
+            {`合计${amount}`}
+          </Text>
+        ) : (
+          <Text dimColor size="caption" tabular>
+            {`合计${amount}`}
+          </Text>
+        )}
       </Box>
-      {/* 第二行全是暗的小字：文件夹 · 多久以前，右边是相当于多少周额度 */}
+      {/* 第二行：左边多久以前，右边相当于多少周额度，和金额同一套四档颜色 */}
       <Box flexDirection="row" justifyContent="space-between" gap={1}>
-        <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
-          <Text dimColor size="caption">
-            {clip(r.folder, cells - 1 - widthOf(age, isTerminal) - (quota ? widthOf(quota, isTerminal) + 1 : 0), isTerminal)}
-          </Text>
-          <Text dimColor size="caption">
-            {age}
-          </Text>
-        </Box>
+        <Text size="caption">{age}</Text>
         {quota ? (
-          <Text dimColor size="caption">
-            {quota}
-          </Text>
+          quotaColor ? (
+            <Text size="caption" color={quotaColor}>
+              {quota}
+            </Text>
+          ) : (
+            <Text dimColor size="caption">
+              {quota}
+            </Text>
+          )
         ) : null}
       </Box>
       <Box flexDirection="row" gap={1} marginTop="xs">
@@ -2265,10 +2273,28 @@ export const register: Register = on => {
                   )
                 ) : null}
                 {pace && pace.projected !== null ? (
-                  <Text dimColor size="footnote">
+                  // 说明文字暗、里面的时间和百分比白，一眼先看到数
+                  <Text size="footnote">
                     {pace.fullAt > 0
-                      ? `约 ${fmtLeft(new Date(pace.fullAt).toISOString(), now)} 用满 · ${fmtLeft(l.resetsAt, now)} 后重置`
-                      : `按此速度重置时约 ${Math.round(pace.projected)}%`}
+                      ? [
+                          <Text key="a" dimColor>
+                            约{' '}
+                          </Text>,
+                          fmtLeft(new Date(pace.fullAt).toISOString(), now),
+                          <Text key="b" dimColor>
+                            {' 用满 · '}
+                          </Text>,
+                          fmtLeft(l.resetsAt, now),
+                          <Text key="c" dimColor>
+                            {' 后重置'}
+                          </Text>,
+                        ]
+                      : [
+                          <Text key="a" dimColor>
+                            {'按此速度重置时约 '}
+                          </Text>,
+                          `${Math.round(pace.projected)}%`,
+                        ]}
                   </Text>
                 ) : null}
               </Box>
@@ -2458,7 +2484,7 @@ export const register: Register = on => {
                 ) : (
                   <Text dimColor> </Text>
                 )}
-                <Text key="trend-label" dimColor tabular>
+                <Text key="trend-label" tabular>
                   {trend.label}
                 </Text>
                 {trend.hasNewer ? (

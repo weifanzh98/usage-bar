@@ -244,7 +244,7 @@ test('后台请求按引擎每次退出时的总账增量逐日记账', async ($
   expect((await paneRow($, A)).usd).toBe(2.5)
   const self = await paneRow($, SELF)
   expect(self.usd).toBe(1.5)
-  expect(self.text).toContain('整场合计≈$2.90')
+  expect(self.text).toContain('合计≈$2.90')
   expect(self.text).toContain('后台请求')
   // 今天：A 2.5 + K 2 + R 2.6 + Q 2.25 + F 1 + 本对话 1.5
   expect(self.today).toBe(11.85)

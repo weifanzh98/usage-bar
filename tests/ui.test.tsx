@@ -459,7 +459,7 @@ test('对话换了（/clear 或进程内切换）：几秒内认出新的当前�
   expect(v.rows).toContain('▸ 旧对话')
 })
 
-test('面板里展开一个对话：第一行是醒目的整场合计，即使它和所选范围的金额一样', async ($, on) => {
+test('面板里展开一个对话：第一行右边是“合计 金额”（小号字），即使它和所选范围的金额一样', async ($, on) => {
   const w = world(on, { now: NOW, self: SELF })
   // 昨天 $30，今天 $1：所选范围（今日）是 $1，整场是 $31
   w.put(
@@ -477,20 +477,20 @@ test('面板里展开一个对话：第一行是醒目的整场合计，即使�
     const row = await ui.find({ key: `row-${id}` })
     await ui.unmount()
     const json = JSON.stringify(row)
-    // 整棵树里最后一次出现的“整场合计”是那个标签本身，它后面紧跟着的就是金额和金额的样式
-    const at = json.lastIndexOf('整场合计')
+    // “合计 金额”是一段字，样式就在它附近
+    const at = json.lastIndexOf('合计≈')
     const after = json.slice(at, at + 400)
     return { text: row?.text as string, isHeading: after.includes('"size":"heading"'), color: /"color":"(\w+)"/.exec(after)?.[1] }
   }
   const self = await total(SELF)
-  expect(self.text).toContain('▾ 跨天的对话≈$1.00整场合计≈$31.00')
-  expect(self.isHeading).toBe(true)
-  // 整场合计不再用红黄绿
+  expect(self.text).toContain('▾ 跨天的对话≈$1.00proj合计≈$31.00')
+  // 合计的金额和“合计”两个字一样是小号字；没有每周限额时不上色
+  expect(self.isHeading).toBe(false)
   expect(self.color).toBeUndefined()
 
   await press($, `toggle-${sid(1)}`)
   const other = await total(sid(1))
-  expect(other.text).toContain('▾ 只有今天≈$2.00整场合计≈$2.00')
+  expect(other.text).toContain('▾ 只有今天≈$2.00proj合计≈$2.00')
   expect(other.color).toBeUndefined()
 })
 
