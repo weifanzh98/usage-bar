@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Amounts, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
+import type { Amounts, HistCycle, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
 
 // ───────── 可调参数 ─────────
 const LIMIT_WARN = 50 // 限额用量 ≥50% 变黄
@@ -59,9 +59,10 @@ const summaryA = atom(
 )
 const viewA = atom(
   { plugin: 'usage-bar', key: 'view' } as const,
-  { range: 'today', sort: 'cost', isGrouped: false, folder: null, expanded: 'self', limit: PAGE } as View,
-  { shape: 'view-1' },
+  { range: 'today', sort: 'cost', isGrouped: false, folder: null, expanded: 'self', limit: PAGE, chart: 'cycle', chartBack: 0 } as View,
+  { shape: 'view-2' },
 )
+const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
 
 // ───────── 格式化 ─────────
 // 颜色按显示出来的那个数定：写着 50% 就该是黄的，写着 $5.00 也一样（原始值可能是 49.6、4.996）
@@ -564,6 +565,11 @@ let shownLimits = ''
 let planLimits: Limit[] = []
 let planTriedAt = 0
 let hasCleanedDebug = false
+// 用量走势的记录：上次看到的各窗口读数、什么时候、存档读过没有、已显示的那份
+let histSig = ''
+let histSeenAt = 0
+let histLoaded = false
+let shownHistory = ''
 
 // 把一个记录文件从上次读到的地方接着读完。直接改 dg 和 file：调用方传进来的是副本，读失败就整份丢掉。
 async function readInto(
@@ -1216,6 +1222,11 @@ async function shareLimits($: EngineInterface) {
     if (merged.length > 0 && JSON.stringify(merged) !== JSON.stringify(shared)) {
       await $.store.set('limits', { at: now, list: merged })
     }
+    try {
+      await recordHistory($, merged, now)
+    } catch {
+      // 走势记不上不影响限额显示，下一次再记
+    }
     // 没带重置时间的读数只在这个对话里顶一下：某种窗口没有还在走的带时间读数时，显示自己手里最近的那份。
     // 它会跟着来源随时更新（能降下去），不会像汇总那样只升不降地卡住
     const shown = [...merged]
@@ -1340,6 +1351,263 @@ const paceMeter = (Text: any, used: number, elapsed: number, color: string, cell
     else parts.push(<Text key={`c${i}`} color={i < filled ? color : undefined} dimColor={i >= filled}>━</Text>)
   }
   return <Text mono>{parts}</Text>
+}
+
+// ───────── 用量走势：每个每周窗口的实测百分比，变了才记一个点 ─────────
+// 存档里每个窗口每一轮一条：r 是这一轮的重置时间，seen 是最后一次看到这一轮读数的时间，
+// p 是 [离这一轮开始的分钟数, 百分比] 依次排开。百分比取整，只升不降，所以一轮最多一百来个点。
+const HIST_KEEP = 400 * DAY // 记录保留多久
+const HIST_SEEN_MS = 30 * 60 * 1000 // 百分比没变时，多久更新一次“最后看到”
+const isWeekly = (kind: string) => kind === 'seven_day' || kind.startsWith('seven_day_')
+const cleanHistory = (raw: unknown): HistCycle[] =>
+  (Array.isArray(raw) ? raw : [])
+    .filter(
+      (c): c is HistCycle =>
+        !!c &&
+        typeof c.kind === 'string' &&
+        isWeekly(c.kind) &&
+        isNum(c.r) &&
+        isNum(c.seen) &&
+        Array.isArray(c.p) &&
+        c.p.length >= 2 &&
+        c.p.length % 2 === 0 &&
+        c.p.every(isNum),
+    )
+    .map(c => ({ kind: clean(c.kind.slice(0, 40)), r: c.r, seen: c.seen, p: c.p.slice(-600) }))
+    .slice(-300)
+
+async function recordHistory($: EngineInterface, merged: Limit[], now: number) {
+  // 只记还在走的窗口
+  const live = merged.filter(l => isWeekly(l.kind) && resetsOf(l) > now && resetsOf(l) - WEEK <= now)
+  const sig = live.map(l => `${l.kind}|${resetsOf(l)}|${Math.round(l.percentUsed)}`).join(';')
+  if (histLoaded && sig === histSig && now - histSeenAt < HIST_SEEN_MS) return
+  const list = cleanHistory(await $.store.get('history'))
+  let isChanged = false
+  for (const l of live) {
+    const r = resetsOf(l)
+    const pct = Math.max(0, Math.round(l.percentUsed))
+    const off = Math.max(0, Math.round((now - (r - WEEK)) / 60000))
+    const c = list.find(x => x.kind === l.kind && Math.abs(x.r - r) < 300_000)
+    if (!c) {
+      list.push({ kind: l.kind, r, seen: now, p: [off, pct] })
+      isChanged = true
+    } else if (c.p[c.p.length - 1] !== pct) {
+      c.p.push(Math.max(off, c.p[c.p.length - 2] ?? 0), pct)
+      c.seen = Math.max(c.seen, now)
+      isChanged = true
+    } else if (now - c.seen >= HIST_SEEN_MS) {
+      c.seen = now
+      isChanged = true
+    }
+  }
+  const kept = list.filter(c => c.r > now - HIST_KEEP)
+  if (isChanged || kept.length !== list.length) await $.store.set('history', kept)
+  histLoaded = true
+  histSig = sig
+  histSeenAt = now
+  const json = JSON.stringify(kept)
+  if (json === shownHistory) return
+  shownHistory = json
+  await update($, historyA, () => kept)
+}
+
+// 一轮里的点换成 [时间, 百分比]；最后补一个点把线拉到“现在”（还在走的一轮）或最后看到的时候
+const cyclePoints = (c: HistCycle, now: number) => {
+  const start = c.r - WEEK
+  const pts: [number, number][] = []
+  for (let i = 0; i + 1 < c.p.length; i += 2) pts.push([start + c.p[i]! * 60000, c.p[i + 1]!])
+  const last = pts[pts.length - 1]
+  const end = c.r > now ? now : Math.min(c.r, c.seen)
+  if (last && end > last[0]) pts.push([end, last[1]])
+  return pts
+}
+
+const TREND_COLORS = ['#6A9BCC', '#7FB069', '#B48EAD', '#C9A227']
+const trendColor = (kind: string, i: number) => (kind === 'seven_day' ? '#D97757' : TREND_COLORS[i % TREND_COLORS.length]!)
+const trendName = (kind: string) => (kind === 'seven_day' ? '本周' : limitLabel(kind).replace(/^本周·/, ''))
+const WEEKDAYS = '日一二三四五六'
+const hm = (t: number) => {
+  const d = new Date(t)
+  return `${d.getMonth() + 1}/${d.getDate()} 周${WEEKDAYS[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const f1 = (n: number) => String(Math.round(n * 10) / 10)
+
+type TrendSeries = { kind: string; color: string; parts: [number, number][][] }
+type TrendSpec = {
+  t0: number
+  t1: number
+  now: number
+  series: TrendSeries[]
+  ticks: { t: number; label: string; isLabelCentered: boolean }[]
+  /** 周期视图：从这一轮开头 0% 到结尾 100% 的均匀线 */
+  isPaceLine: boolean
+  /** 还在走的一轮：从现在到重置按当前速度的预测 */
+  projection: { from: [number, number]; to: [number, number] } | null
+  /** 月视图：重置的时刻，和那一轮最后的百分比 */
+  resets: { t: number; peak: number | null }[]
+}
+
+// 画成 SVG：坐标、网格、各窗口的折线、悬停时看每个点的时间和百分比
+const trendSvg = (s: TrendSpec) => {
+  const W = 320
+  const H = 176
+  const L = 36
+  const R = W - 8
+  const T = 24
+  const B = H - 22
+  const top = Math.max(100, ...s.series.flatMap(x => x.parts.flat().map(p => Math.ceil(p[1] / 10) * 10)))
+  const x = (t: number) => L + ((t - s.t0) / (s.t1 - s.t0)) * (R - L)
+  const y = (p: number) => B - (p / top) * (B - T)
+  const out: string[] = []
+  out.push(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="system-ui, sans-serif" font-size="11">`,
+    `<defs><clipPath id="plot"><rect x="${L}" y="${T - 2}" width="${R - L}" height="${B - T + 4}"/></clipPath></defs>`,
+  )
+  // 横线和刻度：0、50%、100%（超过 100 时到最高那条）
+  for (const p of [0, 50, 100, top].filter((v, i, a) => a.indexOf(v) === i && v <= top)) {
+    out.push(`<line x1="${L}" y1="${f1(y(p))}" x2="${R}" y2="${f1(y(p))}" stroke="#888" stroke-opacity="${p === 0 ? 0.5 : 0.22}" stroke-width="0.6"/>`)
+    out.push(`<text x="${L - 4}" y="${f1(y(p) + 4)}" text-anchor="end" fill="#888">${p === 0 ? '0' : `${p}%`}</text>`)
+  }
+  for (const k of s.ticks) {
+    out.push(`<line x1="${f1(x(k.t))}" y1="${T}" x2="${f1(x(k.t))}" y2="${B}" stroke="#888" stroke-opacity="0.12" stroke-width="0.6"/>`)
+    const at = k.isLabelCentered ? x(k.t + DAY / 2) : x(k.t)
+    if (at <= R + 1) out.push(`<text x="${f1(at)}" y="${H - 7}" text-anchor="middle" fill="#888">${esc(k.label)}</text>`)
+  }
+  out.push(`<g clip-path="url(#plot)">`)
+  if (s.isPaceLine) {
+    out.push(`<line x1="${L}" y1="${f1(y(0))}" x2="${R}" y2="${f1(y(100))}" stroke="#888" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="3 3"/>`)
+  }
+  for (const r of s.resets) {
+    out.push(`<line x1="${f1(x(r.t))}" y1="${T}" x2="${f1(x(r.t))}" y2="${B}" stroke="#D97757" stroke-opacity="0.55" stroke-width="0.8" stroke-dasharray="2 2"/>`)
+  }
+  if (s.now > s.t0 && s.now < s.t1) {
+    out.push(`<line x1="${f1(x(s.now))}" y1="${T}" x2="${f1(x(s.now))}" y2="${B}" stroke="#D97757" stroke-opacity="0.35" stroke-width="1"/>`)
+  }
+  for (const se of s.series) {
+    for (const part of se.parts) {
+      if (part.length === 0) continue
+      const d = part.map(([t, p], i) => `${i === 0 ? 'M' : 'L'}${f1(x(t))} ${f1(y(p))}`).join(' ')
+      if (part.length > 1) out.push(`<path d="${d}" fill="none" stroke="${se.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`)
+      else out.push(`<circle cx="${f1(x(part[0]![0]))}" cy="${f1(y(part[0]![1]))}" r="2.5" fill="${se.color}"/>`)
+    }
+  }
+  if (s.projection) {
+    const { from, to } = s.projection
+    const main = s.series.find(se => se.kind === 'seven_day') ?? s.series[0]
+    out.push(
+      `<path d="M${f1(x(from[0]))} ${f1(y(from[1]))} L${f1(x(to[0]))} ${f1(y(to[1]))}" fill="none" stroke="${main?.color ?? '#888'}" stroke-width="1.4" stroke-dasharray="1 3" stroke-linecap="round"/>`,
+    )
+  }
+  out.push(`</g>`)
+  // 月视图：每一轮重置前最后的百分比
+  for (const r of s.resets) {
+    if (r.peak === null) continue
+    out.push(`<text x="${f1(Math.min(R - 10, Math.max(L + 10, x(r.t))))}" y="${f1(Math.max(T + 8, y(r.peak) - 5))}" text-anchor="middle" fill="#999">${r.peak}%</text>`)
+  }
+  // 悬停：每个记下的点一个透明圆，带时间和百分比
+  for (const se of s.series) {
+    for (const part of se.parts) {
+      for (const [t, p] of part) {
+        if (t < s.t0 || t > s.t1) continue
+        out.push(`<circle cx="${f1(x(t))}" cy="${f1(y(p))}" r="5" fill="transparent"><title>${esc(`${hm(t)} · ${trendName(se.kind)} ${p}%`)}</title></circle>`)
+      }
+    }
+  }
+  // 图例：各窗口在这一段里最后的百分比
+  let lx = L
+  for (const se of s.series) {
+    const inside = se.parts.flat().filter(p => p[0] <= s.t1)
+    const last = inside[inside.length - 1]
+    const label = `${trendName(se.kind)}${last ? ` ${last[1]}%` : ''}`
+    out.push(`<circle cx="${lx + 4}" cy="11" r="3.5" fill="${se.color}"/>`)
+    out.push(`<text x="${lx + 11}" y="15" fill="#999">${esc(label)}</text>`)
+    lx += 22 + [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e7f ? 11 : 6.5), 0)
+  }
+  out.push(`</svg>`)
+  return out.join('')
+}
+
+// 终端里没有矢量图：每个窗口一行方块字走势
+const SPARKS = '▁▂▃▄▅▆▇█'
+const sparkLine = (parts: [number, number][][], t0: number, t1: number, cells: number) => {
+  const pts = parts.flat().sort((a, b) => a[0] - b[0])
+  let out = ''
+  for (let i = 0; i < cells; i++) {
+    const end = t0 + ((i + 1) / cells) * (t1 - t0)
+    const begin = t0 + (i / cells) * (t1 - t0)
+    const inCell = pts.filter(p => p[0] <= end)
+    const last = inCell[inCell.length - 1]
+    // 这一格之前和之内都没有点，或者已经过了最后一个点：空着
+    if (!last || pts[pts.length - 1]![0] < begin) {
+      out += ' '
+      continue
+    }
+    out += SPARKS[Math.min(SPARKS.length - 1, Math.max(0, Math.round((last[1] / 100) * (SPARKS.length - 1))))]
+  }
+  return out
+}
+
+// 选中的那一段（某一轮或某个月）要画什么
+const trendSpecOf = (history: HistCycle[], mode: 'cycle' | 'month', back: number, now: number, limits: Limit[]) => {
+  const kinds = [...new Set(history.map(c => c.kind))].sort((a, b) => byLimitOrder({ kind: a } as Limit, { kind: b } as Limit))
+  const colorOf = (kind: string) => trendColor(kind, Math.max(0, kinds.filter(k => k !== 'seven_day').indexOf(kind)))
+  if (mode === 'cycle') {
+    // 以“本周”的轮次为准；没有就用记过的所有轮次
+    const main = history.filter(c => c.kind === 'seven_day')
+    const base = (main.length > 0 ? main : history).map(c => c.r).sort((a, b) => b - a)
+    const rounds = base.filter((r, i) => i === 0 || Math.abs(base[i - 1]! - r) >= 300_000)
+    if (rounds.length === 0) return null
+    const at = Math.min(Math.max(0, back), rounds.length - 1)
+    const r = rounds[at]!
+    const t0 = r - WEEK
+    const series: TrendSeries[] = []
+    for (const kind of kinds) {
+      const c = history.filter(x => x.kind === kind).find(x => Math.abs(x.r - r) < 3.5 * DAY)
+      if (c) series.push({ kind, color: colorOf(kind), parts: [cyclePoints(c, now)] })
+    }
+    const ticks = Array.from({ length: 7 }, (_, k) => ({ t: t0 + k * DAY, label: WEEKDAYS[new Date(t0 + k * DAY + DAY / 2).getDay()]!, isLabelCentered: true }))
+    let projection: TrendSpec['projection'] = null
+    const live = limits.find(l => l.kind === 'seven_day' && Math.abs(resetsOf(l) - r) < 300_000)
+    const pace = live && r > now ? paceOf(live, now) : null
+    if (pace && pace.projected !== null) projection = { from: [now, pace.used], to: [r, pace.projected] }
+    const fmt = (t: number) => `${new Date(t).getMonth() + 1}/${new Date(t).getDate()}`
+    return {
+      label: `${fmt(t0)}–${fmt(r)}`,
+      hasOlder: at < rounds.length - 1,
+      hasNewer: at > 0,
+      spec: { t0, t1: r, now, series, ticks, isPaceLine: true, projection, resets: [] } as TrendSpec,
+    }
+  }
+  // 月视图：这个月里每一轮各画一段，重置的地方画竖线、标出那一轮最后到了多少
+  if (history.length === 0) return null
+  const d = new Date(now)
+  const t0 = new Date(d.getFullYear(), d.getMonth() - back, 1).getTime()
+  const t1 = new Date(d.getFullYear(), d.getMonth() - back + 1, 1).getTime()
+  const oldest = Math.min(...history.map(c => c.r - WEEK))
+  const series: TrendSeries[] = []
+  for (const kind of kinds) {
+    const parts = history
+      .filter(c => c.kind === kind && c.r > t0 && c.r - WEEK < t1)
+      .sort((a, b) => a.r - b.r)
+      .map(c => cyclePoints(c, now))
+    if (parts.length > 0) series.push({ kind, color: colorOf(kind), parts })
+  }
+  const mainCycles = history.filter(c => c.kind === (kinds.includes('seven_day') ? 'seven_day' : kinds[0])).sort((a, b) => a.r - b.r)
+  const resets = mainCycles
+    .filter(c => c.r > t0 && c.r < t1 && c.r <= now)
+    .map(c => ({ t: c.r, peak: c.p[c.p.length - 1] ?? null }))
+  const days = Math.round((t1 - t0) / DAY)
+  const ticks = [1, 8, 15, 22, 29]
+    .filter(n => n <= days)
+    .map(n => ({ t: new Date(d.getFullYear(), d.getMonth() - back, n).getTime(), label: String(n), isLabelCentered: false }))
+  const md = new Date(t0)
+  return {
+    label: `${md.getFullYear()}年${md.getMonth() + 1}月`,
+    hasOlder: oldest < t0,
+    hasNewer: back > 0,
+    spec: { t0, t1, now, series, ticks, isPaceLine: false, projection: null, resets } as TrendSpec,
+  }
 }
 
 const lineMeter = (Text: any, percent: number, color: string, cells: number) => {
@@ -1698,7 +1966,10 @@ export const register: Register = on => {
 
   // 各对话用量面板
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    // 终端里没有矢量图
+    const Svg = e.surface !== 'terminal' && 'Svg' in els ? (els as { Svg: any }).Svg : null
     const rows = await read($, rowsA)
     const sum = await read($, summaryA)
     const view = await read($, viewA)
@@ -1707,6 +1978,7 @@ export const register: Register = on => {
     const weekly = (await read($, limitsA))
       .filter(l => l.kind === 'seven_day' || l.kind.startsWith('seven_day_'))
       .map(l => ({ l, pace: paceOf(l, now) }))
+    const trend = trendSpecOf(await read($, historyA), view.chart, view.chartBack, now, await read($, limitsA))
     // 按钮按下时才算：change 拿到的是当下的视图，不是这一帧画出来时的那份，
     // 所以连按两下“其余”会多出两页，而不是一页
     const applyView = async (change: (v: View) => Partial<View>) => {
@@ -2002,6 +2274,74 @@ export const register: Register = on => {
           <Text dimColor size="footnote">
             还有 {sum.pending} 个记录文件在排队读取
           </Text>
+        ) : null}
+
+        {/* 用量走势：每个每周窗口的实测百分比，看一轮或一个月，可以往前翻 */}
+        {trend ? (
+          <Box key="trend" flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Box flexDirection="row" gap={2}>
+                {(
+                  [
+                    ['cycle', '周期'],
+                    ['month', '月'],
+                  ] as const
+                ).map(([m, label]) =>
+                  view.chart === m ? (
+                    <Button key={`chart-${m}`} plain onPress={() => setView(() => ({ chart: m, chartBack: 0 }))}>
+                      <Text weight="semibold" color="claude" underline>
+                        {label}
+                      </Text>
+                    </Button>
+                  ) : (
+                    <Button key={`chart-${m}`} plain dimColor label={label} onPress={() => setView(() => ({ chart: m, chartBack: 0 }))} />
+                  ),
+                )}
+              </Box>
+              <Box flexDirection="row" gap={1}>
+                {trend.hasOlder ? (
+                  <Button key="trend-older" plain dimColor label="‹" onPress={() => setView(v => ({ chartBack: v.chartBack + 1 }))} />
+                ) : (
+                  <Text dimColor> </Text>
+                )}
+                <Text key="trend-label" dimColor tabular>
+                  {trend.label}
+                </Text>
+                {trend.hasNewer ? (
+                  <Button key="trend-newer" plain dimColor label="›" onPress={() => setView(v => ({ chartBack: Math.max(0, v.chartBack - 1) }))} />
+                ) : (
+                  <Text dimColor> </Text>
+                )}
+              </Box>
+            </Box>
+            {Svg ? (
+              <Svg
+                key="trend-chart"
+                source={trendSvg(trend.spec)}
+                alt={`${trend.label} ${trend.spec.series
+                  .map(se => {
+                    const part = se.parts[se.parts.length - 1]
+                    return `${trendName(se.kind)} ${part?.[part.length - 1]?.[1] ?? 0}%`
+                  })
+                  .join('，')}`}
+                isInteractive
+              />
+            ) : (
+              trend.spec.series.map(se => {
+                const part = se.parts[se.parts.length - 1]
+                const last = part?.[part.length - 1]
+                return (
+                  <Box key={`spark-${se.kind}`} flexDirection="column">
+                    <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                      <Text dimColor>{trendName(se.kind)}</Text>
+                      <Text tabular>{last ? `${last[1]}%` : ''}</Text>
+                    </Box>
+                    <Text mono>{sparkLine(se.parts, trend.spec.t0, trend.spec.t1, cells + 4)}</Text>
+                  </Box>
+                )
+              })
+            )}
+          </Box>
         ) : null}
       </Box>
     )

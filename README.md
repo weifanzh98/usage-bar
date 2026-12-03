@@ -5,7 +5,7 @@
 A [Claude Code](https://claude.com/claude-code) mod that keeps your usage in view while you work:
 
 - **A one-line band above the prompt** — the 5-hour and weekly rate-limit windows of your account with a meter, percentage and reset countdown, plus the estimated cost of the current conversation.
-- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown, plus how far through each weekly window you are (including per-model windows such as *Weekly · Fable*) and where you will end up at the current pace.
+- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown, plus how far through each weekly window you are (including per-model windows such as *Weekly · Fable*), where you will end up at the current pace, and a line chart of each window over a reset cycle or a month.
 
 Everything is computed locally from the transcripts Claude Code already writes. Nothing leaves your machine except one request to Anthropic's own usage endpoint (see [Privacy](#privacy)).
 
@@ -34,6 +34,7 @@ Open or close it with `/usage-all` (`/usage-all mini` opens a small widget inste
 - Range tabs: today / 7 days / 30 days / all; sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
 - Each row is one conversation; expand it to see its **whole total**, folder, last activity, input / output / cache-read tokens, and a share bar by *model · effort*, including **background requests** (see below).
 - Side chats (`/btw`) are folded into the conversation they came from.
+- **Usage trend** at the bottom — a line chart of each weekly window's measured percentage. `周期` shows one reset cycle (with the even-pace diagonal and, for the current cycle, a dotted line to where the current pace ends), `月` shows a month with each reset marked and the peak it reached; `‹ ›` steps back and forward. Hover a point to see its time and value. Only real readings are drawn: the mod stores a point whenever a window's whole percentage changes, so the chart starts empty and fills in from the day you install it (kept for 400 days). In a terminal it is a row of block characters per window.
 - Laid out for the narrowest pane width (about 30 columns).
 
 ## Install
@@ -81,7 +82,7 @@ To uninstall, remove the folder from the setting and restart.
 ## Privacy
 
 - Transcripts are read for usage metadata only (model, token counts, timestamps, titles); the mod never reads message text beyond the first prompt, which it uses as a fallback title.
-- Per-conversation summaries are kept in the mod's own store file in `~/.claude/plugins/store/`.
+- Per-conversation summaries and the rate-limit readings for the trend chart are kept in the mod's own store file in `~/.claude/plugins/store/`.
 - The only network request is `GET https://api.anthropic.com/api/oauth/usage`, made through the engine's credential handle: the mod never sees your token, and the engine only sends it to Anthropic's domain. All sessions together make at most one request every 3 minutes.
 
 ## Development

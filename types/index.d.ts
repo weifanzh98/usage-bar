@@ -47,7 +47,13 @@ export type View = {
   /** 展开详情的对话 id；'self' 表示当前对话；null 表示都收起 */
   expanded: string | null
   limit: number
+  /** 用量走势看一轮（周期）还是一个月 */
+  chart: 'cycle' | 'month'
+  /** 往前翻了几轮（或几个月）；0 是现在这一轮（这个月） */
+  chartBack: number
 }
+/** 某个每周窗口某一轮的实测百分比：r 重置时间，seen 最后看到的时间，p 依次是 [离这一轮开始的分钟数, 百分比] */
+export type HistCycle = { kind: string; r: number; seen: number; p: number[] }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -60,6 +66,7 @@ declare module 'claude-code' {
       rows: Shaped<Row[]>
       summary: Shaped<Summary>
       view: Shaped<View>
+      history: Shaped<HistCycle[]>
     }
   }
 }
