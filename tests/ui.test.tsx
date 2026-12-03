@@ -181,7 +181,7 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   expect(text).toContain('本周 ━━━━━━━━ 82% ↻ 1d2h')
   // 按模型的窗口不放在这一行，在面板的本周期进度里；已经过了重置时间的不再显示旧百分比
   expect(text).not.toContain('Fable')
-  expect(await paceText($)).toContain('本周·Fable已重置')
+  expect(await paceText($)).toContain('Fable已重置')
   expect(text).toContain('本对话 ≈$1.50 · 输出 50k')
   expect(text).toContain('今日 ≈$3.50')
   // 本对话的总费用是强调的（加粗、上色；用量太少估不出周额度，按美元：$1.50 绿）；今日合计只是顺带一提（暗色、不加粗、不上色）
@@ -521,8 +521,8 @@ test('按模型的每周限额：用引擎代持的凭证问账号用量接口�
   // 按模型的窗口在面板里
   expect(text).not.toContain('Fable')
   const pace = await paceText($)
-  expect(pace).toContain('本周·Opus53%')
-  expect(pace).toContain('本周·Fable61%')
+  expect(pace).toContain('Opus53%')
+  expect(pace).toContain('Fable61%')
   expect(text + pace).not.toContain('mystery')
   expect(text).not.toContain('extra')
   // 只发给 Anthropic 自己的域名，带的是引擎给的凭证句柄
@@ -566,9 +566,9 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   await ui.unmount()
   expect(all.text).toContain('本周30%')
   expect(all.text).toContain('按此速度重置时约 60%')
-  expect(fable.text).toContain('本周·Fable80%')
-  expect(fable.text).toContain('约 21h00m 用满 · 3d12h 后重置')
-  expect(opus.text).toContain('本周·Opus5%')
+  expect(fable.text).toContain('Fable80%')
+  expect(fable.text).toContain('约 21小时 用满 · 3天12小时 后重置')
+  expect(opus.text).toContain('Opus5%')
   expect(opus.text).not.toContain('按此速度')
   expect(opus.text).not.toContain('用满')
   const tint = (t: string) => (nodes.find((a: any) => a.type === 'Text' && a.text === t) as any)?.props.color

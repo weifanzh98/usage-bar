@@ -156,7 +156,7 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await w.clock.advance(5_000)
   let text = await bandText($)
   expect(text).toContain('5 小时 ━━━━━━━━ 0%')
-  expect(await paceText($)).toBe('本周·Opus0%')
+  expect(await paceText($)).toBe('Opus0%')
   expect(text).not.toContain('已重置')
 
   // 窗口真的开始走了：接口带回新一轮的重置时间（3 分钟问一次）
@@ -165,7 +165,7 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await w.clock.advance(240_000)
   text = await bandText($)
   expect(text).toContain('5 小时 ━━━━━━━━ 2% ↻')
-  expect(await paceText($)).toContain('本周·Opus1%')
+  expect(await paceText($)).toContain('Opus1%')
   expect((w.store.get('limits') as any).list).toEqual([
     { kind: 'five_hour', percentUsed: 2, resetsAt: next[0] },
     { kind: 'seven_day_opus', percentUsed: 1, resetsAt: next[1] },

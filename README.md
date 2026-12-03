@@ -5,7 +5,7 @@
 A [Claude Code](https://claude.com/claude-code) mod that keeps your usage in view while you work:
 
 - **A one-line band above the prompt** — the 5-hour and weekly rate-limit windows of your account with a meter, percentage and reset countdown, plus the estimated cost of the current conversation.
-- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown, plus how far through each weekly window you are (including per-model windows such as *Weekly · Fable*), where you will end up at the current pace, and a line chart of each window over a reset cycle or a month.
+- **A "Conversation usage" pane** (`/usage-all`) — what each conversation has cost today, in the last 7 or 30 days, or in total, with a per-model / per-effort breakdown, plus how far through each weekly window you are (including per-model windows such as *Fable*), where you will end up at the current pace, and a line chart of each window over a reset cycle or a month.
 
 Everything is computed locally from the transcripts Claude Code already writes. Nothing leaves your machine except one request to Anthropic's own usage endpoint (see [Privacy](#privacy)).
 
@@ -30,9 +30,9 @@ Everything is computed locally from the transcripts Claude Code already writes. 
 Open or close it with `/usage-all` (`/usage-all mini` opens a small widget instead). The toggle applies to every open conversation.
 
 - Tiles for **today** and **last 7 days**.
-- **This week's pace** — for each weekly window (all models and per-model): the percentage used, on a bar whose marker shows how much of the week has elapsed (the even-pace point). Green while on pace, yellow when more than 10 points ahead, red when the current pace would use it up before the reset. From the second day on it also shows a projection, e.g. `按此速度重置时约 63%` (≈ 63 % at reset) or `约 21h00m 用满 · 3d12h 后重置` (used up in 21 h, resets in 3 d 12 h).
+- **This week's pace** — for each weekly window (all models and per-model): the percentage used, on a bar whose marker shows how much of the week has elapsed (the even-pace point). Green while on pace, yellow when more than 10 points ahead, red when the current pace would use it up before the reset. From the second day on it also shows a projection, e.g. `按此速度重置时约 63%` (≈ 63 % at reset) or `约 21小时 用满 · 3天12小时 后重置` (used up in 21 h, resets in 3 days 12 h).
 - Amounts in the list follow the same rule as `本对话`. An expanded row shows its whole total and its share of a week's limit (`周额度 22%`); both are colored by that share, with the same four tiers. The share bar and the trend chart color by model: Fable blue, Opus purple, Sonnet / Haiku green, darker for higher effort; background requests grey. The accent color marks only the current conversation.
-- The list shows 6 conversations by default (the current one always among them) so the trend chart at the bottom stays in view; `＋ 其余 N 个` lists the rest.
+- The list shows 6 conversations by default (the current one always among them) so the trend chart at the bottom stays in view; `＋ 其余 N 个` lists the rest and `－ 收起` folds them back.
 - Range tabs (`日` today, `周` 7 days, `月` 30 days, `全部` all); sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
 - Each row is one conversation; expand it to see its folder, **whole total**, last activity, share of the weekly limit, input / output / cache-read tokens, and a share bar by *model · effort*, including **background requests** (see below).
 - Side chats (`/btw`) are folded into the conversation they came from.

@@ -141,6 +141,15 @@ const fmtLeft = (resetsAt: string | undefined, now: number) => {
   return d > 0 ? `${d}d${h}h` : h > 0 ? `${h}h${String(mm).padStart(2, '0')}m` : `${mm}m`
 }
 
+// 预测里的“多久用满”“多久后重置”写成中文：1天22小时、21小时05分、45分钟
+const fmtLeftZh = (ms: number) => {
+  const m = Math.max(0, Math.floor(ms / 60000))
+  const d = Math.floor(m / 1440)
+  const h = Math.floor((m % 1440) / 60)
+  const mm = m % 60
+  return d > 0 ? `${d}天${h}小时` : h > 0 ? (mm > 0 ? `${h}小时${String(mm).padStart(2, '0')}分` : `${h}小时`) : `${mm}分钟`
+}
+
 const fmtAgo = (ms: number) => {
   const m = Math.floor(ms / 60000)
   if (m < 1) return '刚刚'
@@ -1655,6 +1664,9 @@ const BAR_W = 1000
 const barSvg = (body: string, h: number) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${BAR_W} ${h}" width="${BAR_W}" height="${h}">${body}</svg>`
 
+// 板块之间的灰线：高 4、缩到面板宽时大约 1.5 像素
+const ruleSvg = () => barSvg(`<rect x="0" y="0" width="${BAR_W}" height="4" fill="#808080"/>`, 4)
+
 // 本周期进度：底槽、已用的部分、时间走到哪的一道竖线
 const paceSvg = (used: number, elapsed: number, tone: string) => {
   const H = 32
@@ -2236,12 +2248,26 @@ export const register: Register = on => {
     // 超出列表上限、只计入合计的更早对话；点进某个文件夹时不显示这一行
     const unlisted = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
 
+    // 板块之间的分隔线：桌面端是一道灰线（左右伸出内容一格），终端里是一行暗色横线
+    const rule = (key: string) =>
+      isTerminal ? (
+        <Text key={key} dimColor>
+          {'─'.repeat(Math.max(1, cells))}
+        </Text>
+      ) : (
+        // 往左右各伸出一格，比上下的内容长一点；上下各收回半格，离上下的板块近一点
+        <Box key={key} marginX={-1} marginY={-0.5}>
+          <Svg source={ruleSvg()} alt="" />
+        </Box>
+      )
+
     return (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" gap={1}>
           {statTile(Box, Text, 'today', '今日', sum.usd.today, rows.filter(r => r.usd.today >= 0.005).length)}
           {statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
         </Box>
+        {rule('rule-tiles')}
 
         {/* 本周期进度：每个每周窗口已用多少、时间过了多少，按现在的速度到重置时大约会到多少 */}
         {weekly.length > 0 ? (
@@ -2249,7 +2275,8 @@ export const register: Register = on => {
             {weekly.map(({ l, pace }) => (
               <Box key={`pace-${l.kind}`} flexDirection="column" gap="xs">
                 <Box flexDirection="row" justifyContent="space-between" gap={1}>
-                  <Text weight="semibold">{limitLabel(l.kind)}</Text>
+                  {/* 按模型的窗口只写模型名（Fable），和走势图的图例一致 */}
+                  <Text weight="semibold">{trendName(l.kind)}</Text>
                   {/* 时间过了多少看进度条上的竖线，这里只写已用的百分比 */}
                   {pace ? (
                     <Text tabular weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
@@ -2279,13 +2306,13 @@ export const register: Register = on => {
                             约{' '}
                           </Text>,
                           <Text key="t1" weight="semibold">
-                            {fmtLeft(new Date(pace.fullAt).toISOString(), now)}
+                            {fmtLeftZh(pace.fullAt - now)}
                           </Text>,
                           <Text key="b" dimColor>
                             {' 用满 · '}
                           </Text>,
                           <Text key="t2" weight="semibold">
-                            {fmtLeft(l.resetsAt, now)}
+                            {fmtLeftZh(Date.parse(l.resetsAt ?? '') - now || 0)}
                           </Text>,
                           <Text key="c" dimColor>
                             {' 后重置'}
@@ -2305,6 +2332,7 @@ export const register: Register = on => {
             ))}
           </Box>
         ) : null}
+        {weekly.length > 0 ? rule('rule-pace') : null}
 
         {/* 控制区：四个范围、排序、分组排在一行。桌面端的按钮自带内边距，用小一号的字才放得下；
             面板窄到还放不下时排序和分组另起一行 */}
@@ -2429,13 +2457,17 @@ export const register: Register = on => {
           : null}
 
         {!isFolderList && rest.length > 0 ? (
-          <Button
-            key="more"
-            plain
-            dimColor
-            label={`＋ 其余 ${rest.length} 个 · ≈${fmtUsd(restUsd)}`}
-            onPress={() => setView(() => ({ limit: ROWS_MAX }))}
-          />
+          // 金额和上面每一行的金额一样靠最右
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Button key="more" plain dimColor label={`＋ 其余 ${rest.length} 个`} onPress={() => setView(() => ({ limit: ROWS_MAX }))} />
+            <Text dimColor tabular>
+              ≈{fmtUsd(restUsd)}
+            </Text>
+          </Box>
+        ) : null}
+        {/* 全部列出以后可以再收起来，回到默认的 LIST_FOLDED 个 */}
+        {!isFolderList && rest.length === 0 && view.limit > 0 && list.length > fitCount ? (
+          <Button key="less" plain dimColor label="－ 收起" onPress={() => setView(() => ({ limit: PAGE }))} />
         ) : null}
 
         {unlisted >= 0.01 ? (
@@ -2460,6 +2492,7 @@ export const register: Register = on => {
         ) : null}
 
         {/* 用量走势：每个每周窗口的实测百分比，看一轮或一个月，可以往前翻 */}
+        {trend ? rule('rule-trend') : null}
         {trend ? (
           <Box key="trend" flexDirection="column" gap="xs">
             <Box flexDirection="row" justifyContent="space-between" gap={1}>

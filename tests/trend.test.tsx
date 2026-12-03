@@ -146,7 +146,7 @@ test('没有任何记录、也没有每周窗口时不画走势图', async ($, o
   expect((await chart($)).isShown).toBe(false)
 })
 
-test('有走势图时列表默认只列 6 个，当前对话排在后面也会换上来并展开；按“其余”全部列出', async ($, on) => {
+test('有走势图时列表默认只列 6 个，当前对话排在后面也会换上来并展开；按“其余”全部列出、按“收起”收回来', async ($, on) => {
   const w = world(on, { now: NOW, self: SELF })
   // 本对话最便宜，按费用排在最后
   w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 1_000 })))
@@ -174,6 +174,10 @@ test('有走势图时列表默认只列 6 个，当前对话排在后面也会�
   expect(await rowsOf()).toEqual({ rows: 6, last: `toggle-${SELF}`, hasCard: true, hasMore: true })
   await press($, 'more')
   expect((await rowsOf()).rows).toBe(21)
+  // 全部列出以后有“收起”，按了回到 6 个
+  await press($, 'less')
+  expect(await rowsOf()).toEqual({ rows: 6, last: `toggle-${SELF}`, hasCard: true, hasMore: true })
+  await press($, 'more')
   // 换个范围又回到默认的 6 个
   await press($, 'range-week')
   expect((await rowsOf()).rows).toBe(6)
