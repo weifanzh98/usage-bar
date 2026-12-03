@@ -2249,13 +2249,11 @@ export const register: Register = on => {
             {weekly.map(({ l, pace }) => (
               <Box key={`pace-${l.kind}`} flexDirection="column" gap="xs">
                 <Box flexDirection="row" justifyContent="space-between" gap={1}>
-                  <Text dimColor>{limitLabel(l.kind)}</Text>
+                  <Text weight="semibold">{limitLabel(l.kind)}</Text>
+                  {/* 时间过了多少看进度条上的竖线，这里只写已用的百分比 */}
                   {pace ? (
-                    <Text tabular>
-                      <Text weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
-                        {fmtPct(pace.used)}%
-                      </Text>
-                      {pace.elapsed >= 0 ? <Text dimColor> / 时间 {Math.round(pace.elapsed * 100)}%</Text> : null}
+                    <Text tabular weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
+                      {fmtPct(pace.used)}%
                     </Text>
                   ) : (
                     <Text dimColor>已重置</Text>
@@ -2273,18 +2271,22 @@ export const register: Register = on => {
                   )
                 ) : null}
                 {pace && pace.projected !== null ? (
-                  // 说明文字暗、里面的时间和百分比白，一眼先看到数
+                  // 说明文字暗、里面的时间和百分比白色加粗，一眼先看到数
                   <Text size="footnote">
                     {pace.fullAt > 0
                       ? [
                           <Text key="a" dimColor>
                             约{' '}
                           </Text>,
-                          fmtLeft(new Date(pace.fullAt).toISOString(), now),
+                          <Text key="t1" weight="semibold">
+                            {fmtLeft(new Date(pace.fullAt).toISOString(), now)}
+                          </Text>,
                           <Text key="b" dimColor>
                             {' 用满 · '}
                           </Text>,
-                          fmtLeft(l.resetsAt, now),
+                          <Text key="t2" weight="semibold">
+                            {fmtLeft(l.resetsAt, now)}
+                          </Text>,
                           <Text key="c" dimColor>
                             {' 后重置'}
                           </Text>,
@@ -2293,7 +2295,9 @@ export const register: Register = on => {
                           <Text key="a" dimColor>
                             {'按此速度重置时约 '}
                           </Text>,
-                          `${Math.round(pace.projected)}%`,
+                          <Text key="p" weight="semibold">
+                            {`${Math.round(pace.projected)}%`}
+                          </Text>,
                         ]}
                   </Text>
                 ) : null}
@@ -2484,7 +2488,7 @@ export const register: Register = on => {
                 ) : (
                   <Text dimColor> </Text>
                 )}
-                <Text key="trend-label" tabular>
+                <Text key="trend-label" weight="semibold" tabular>
                   {trend.label}
                 </Text>
                 {trend.hasNewer ? (

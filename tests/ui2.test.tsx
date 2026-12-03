@@ -165,7 +165,7 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await w.clock.advance(240_000)
   text = await bandText($)
   expect(text).toContain('5 小时 ━━━━━━━━ 2% ↻')
-  expect(await paceText($)).toContain('本周·Opus1% / 时间 0%')
+  expect(await paceText($)).toContain('本周·Opus1%')
   expect((w.store.get('limits') as any).list).toEqual([
     { kind: 'five_hour', percentUsed: 2, resetsAt: next[0] },
     { kind: 'seven_day_opus', percentUsed: 1, resetsAt: next[1] },
