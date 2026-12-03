@@ -1830,11 +1830,11 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
         <Text weight="semibold">{folderRoom >= 4 ? clip(r.folder, folderRoom, isTerminal) : ''}</Text>
         {/* “合计金额”是一段字，紧挨着，颜色一起跟着周额度变 */}
         {quotaColor ? (
-          <Text size="caption" color={quotaColor} tabular>
+          <Text size="caption" weight="semibold" color={quotaColor} tabular>
             {`合计${amount}`}
           </Text>
         ) : (
-          <Text dimColor size="caption" tabular>
+          <Text dimColor size="caption" weight="semibold" tabular>
             {`合计${amount}`}
           </Text>
         )}
