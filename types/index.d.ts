@@ -37,6 +37,8 @@ export type Summary = {
   scannedAt: number
   /** 本对话是分叉出来的、还没退出过时：实时总账里属于父对话的那部分金额；否则是 0 */
   base: number
+  /** 最近 9 天每天的合计（本地日期 → 美元），用来估算每 1% 周额度值多少钱 */
+  days: Record<string, number>
 }
 export type View = {
   range: Range

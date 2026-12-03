@@ -56,25 +56,16 @@ const many = (w: ReturnType<typeof world>) => {
   }
 }
 
-test('列表按费用排序、每次显示 10 个、其余的合计写在按钮上', async ($, on) => {
+test('列表按费用排序、全部列出，不折叠', async ($, on) => {
   const w = world(on, { now: NOW, self: SELF })
   many(w)
   await start($, w)
 
-  let v = await look($)
-  expect(v.rows.length).toBe(10)
+  const v = await look($)
+  expect(v.rows.length).toBe(26)
   // 最贵的在最前
   expect(v.rows[0]).toBe('▸ 对话25')
   expect(v.rows[9]).toBe('▸ 对话16')
-  // 其余 16 个：对话 1..15 合计 $120，加上本对话 $0.10
-  expect(v.label('more')).toBe('＋ 其余 16 个 · ≈$120.10')
-
-  await press($, 'more')
-  v = await look($)
-  expect(v.rows.length).toBe(20)
-  await press($, 'more')
-  v = await look($)
-  expect(v.rows.length).toBe(26)
   expect(v.buttonKeys).not.toContain('more')
   // 当前对话默认展开，箭头用强调色标出
   expect(v.rows.at(-1)).toBe('▾ 本对话')
@@ -88,7 +79,7 @@ test('切到按最近排序、点开别的对话、再收起', async ($, on) => 
 
   await press($, 'sort')
   let v = await look($)
-  expect(v.label('sort')).toBe('⇅ 按最近')
+  expect(v.label('sort')).toBe('最近')
   expect(v.rows[0]).toBe('▸ 对话1')
   expect(w.store.get('prefs')).toEqual({ range: 'today', sort: 'recent', isGrouped: false })
 
@@ -110,7 +101,7 @@ test('按文件夹分组：先看文件夹小计，点进去看里面的对话�
 
   await press($, 'group')
   let v = await look($)
-  expect(v.label('group')).toBe('▤ 按文件夹')
+  expect(v.label('group')).toBe('分组')
   expect(v.rows).toEqual([])
   // 乙项目：对话 16..25 合计 $205；甲项目：对话 1..15 合计 $120；本对话在 proj
   expect(v.folders).toEqual(['▸ 乙项目 · 10 个', '▸ 甲项目 · 15 个', '▸ proj · 1 个'])
@@ -118,9 +109,9 @@ test('按文件夹分组：先看文件夹小计，点进去看里面的对话�
   await press($, 'open-甲项目')
   v = await look($)
   expect(v.buttonKeys).toContain('back')
-  expect(v.rows.length).toBe(10)
+  expect(v.rows.length).toBe(15)
   expect(v.rows[0]).toBe('▸ 对话15')
-  expect(v.label('more')).toBe('＋ 其余 5 个 · ≈$15.00')
+  expect(v.label('more')).toBeUndefined()
 
   await press($, 'back')
   v = await look($)
@@ -128,7 +119,7 @@ test('按文件夹分组：先看文件夹小计，点进去看里面的对话�
 
   await press($, 'group')
   v = await look($)
-  expect(v.rows.length).toBe(10)
+  expect(v.rows.length).toBe(26)
 })
 
 test('别的对话改了范围、排序、分组，这边几秒内跟上并回到第一页', async ($, on) => {
@@ -137,21 +128,20 @@ test('别的对话改了范围、排序、分组，这边几秒内跟上并回�
   // 面板是开着的（只有开着时才去对这几项设置）
   w.store.set('pane', 'full')
   await start($, w)
-  await press($, 'more')
-  expect((await look($)).rows.length).toBe(20)
+  expect((await look($)).rows.length).toBe(26)
 
   w.store.set('prefs', { range: 'all', sort: 'recent', isGrouped: false })
   await w.clock.advance(5_000)
   const v = await look($)
-  expect(v.label('sort')).toBe('⇅ 按最近')
-  expect(v.rows.length).toBe(10)
+  expect(v.label('sort')).toBe('最近')
+  expect(v.rows.length).toBe(26)
   // 「全部」这个范围会多出一行合计
   expect(v.texts).toContain('全部')
 
   // 存储里的坏值不理会
   w.store.set('prefs', { range: 'forever', sort: 3, isGrouped: 'yes' })
   await w.clock.advance(5_000)
-  expect((await look($)).label('sort')).toBe('⇅ 按最近')
+  expect((await look($)).label('sort')).toBe('最近')
 })
 
 test('还没有任何记录时面板和那一行都能画出来', async ($, on) => {
@@ -194,7 +184,7 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   expect(await paceText($)).toContain('本周·Fable已重置')
   expect(text).toContain('本对话 ≈$1.50 · 输出 50k')
   expect(text).toContain('今日 ≈$3.50')
-  // 本对话的总费用是强调的（加粗、按金额上色）；今日合计只是顺带一提（暗色、不加粗、不上色）
+  // 本对话的总费用是强调的（加粗、上色；用量太少估不出周额度，按美元：$1.50 绿）；今日合计只是顺带一提（暗色、不加粗、不上色）
   const own = all.find((a: any) => a.type === 'Text' && a.text === '≈$1.50') as any
   expect(own.props.weight).toBe('semibold')
   expect(own.props.color).toBe('success')
@@ -202,11 +192,11 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   expect(today.props.dimColor).toBe(true)
   expect(today.props.color).toBeUndefined()
   expect(today.props.weight).toBeUndefined()
-  // 颜色：<50 绿，50–80 黄，≥80 红
+  // 5 小时按绝对值（<50 绿）；本周按节奏：82% 而时间已过约 85%，绿
   const colors = all
     .filter((a: any) => a.type === 'Text' && /^(<1|[0-9]+)%$/.test((a.text ?? '').trim()))
     .map((a: any) => a.props?.color)
-  expect(colors).toEqual(['success', 'error'])
+  expect(colors).toEqual(['success', 'success'])
 
   const ui = await $.ui.mount(PANE)
   expect(amount((await ui.find({ key: `row-${SELF}` }))?.text)).toBe(1.5)
@@ -413,7 +403,7 @@ test('文件夹列表也跟着排序开关走', async ($, on) => {
   expect((await look($)).folders).toEqual(['▸ 甲项目 · 15 个', '▸ 乙项目 · 10 个', '▸ proj · 1 个'])
 })
 
-test('连按两下“其余”多出两页；份额条每一段都画得出来', async ($, on) => {
+test('全部列出时份额条每一段都画得出来', async ($, on) => {
   const w = world(on, { now: NOW, self: SELF })
   many(w)
   // 本对话换成六种份额：30 / 25 / 20 / 15 / 6（并进“其他”）/ 4（后台请求）
@@ -433,14 +423,22 @@ test('连按两下“其余”多出两页；份额条每一段都画得出来',
   w.state.cost = 100
   await start($, w)
 
-  const ui = await $.ui.mount(PANE)
-  await Promise.all([ui.press({ key: 'more' }), ui.press({ key: 'more' })])
-  await ui.unmount()
   const v = await look($)
   expect(v.rows.length).toBe(26)
+  // 桌面端的份额条是矢量图：六段，各段颜色互不相同
+  const ui2 = await $.ui.mount(PANE)
+  const share = (await ui2.findAll({})).find((a: any) => a.type === 'Svg' && String(a.props.alt).includes('其他')) as any
+  await ui2.unmount()
+  // 桌面端的份额条是矢量图：六段，按模型定色（同一个模型的几段颜色深浅不同或相同），后台请求和「其他」是灰的
+  const fills = [...String(share?.props.source).matchAll(/fill="(#[0-9A-F]+)"/g)].map(m => m[1])
+  expect(fills.length).toBe(6)
+  expect(fills).toContain('#BDBDBD')
 
-  // 26 格的份额条：8 / 6 / 5 / 4 / 2 / 1，哪一段都不为零
-  const bars: string[] = v.texts.filter((t: string) => /^━+$/.test(t))
+  // 终端里 26 格的份额条：8 / 6 / 5 / 4 / 2 / 1，哪一段都不为零
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const texts = (await term.findAll({})).filter((a: any) => a.type === 'Text').map((a: any) => a.text as string)
+  await term.unmount()
+  const bars: string[] = texts.filter((t: string) => /^━+$/.test(t))
   expect(bars.some(t => t.length === 26)).toBe(true)
   expect(bars.filter(t => t.length < 26).map(t => t.length)).toEqual([8, 6, 5, 4, 2, 1])
   expect(v.has('后台请求')).toBe(true)
@@ -487,13 +485,13 @@ test('面板里展开一个对话：第一行是醒目的整场合计，即使�
   const self = await total(SELF)
   expect(self.text).toContain('▾ 跨天的对话≈$1.00整场合计≈$31.00')
   expect(self.isHeading).toBe(true)
-  // $31 ≥ $20：红色
-  expect(self.color).toBe('error')
+  // 整场合计不再用红黄绿
+  expect(self.color).toBeUndefined()
 
   await press($, `toggle-${sid(1)}`)
   const other = await total(sid(1))
   expect(other.text).toContain('▾ 只有今天≈$2.00整场合计≈$2.00')
-  expect(other.color).toBe('success')
+  expect(other.color).toBeUndefined()
 })
 
 test('按模型的每周限额：用引擎代持的凭证问账号用量接口，汇进那一行；几个对话合起来 3 分钟问一次', async ($, on) => {
@@ -567,11 +565,12 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   const nodes = await ui.findAll({})
   await ui.unmount()
   expect(all.text).toContain('本周30% / 时间 50%')
-  expect(all.text).toContain('按此速度，重置时约 60%')
+  expect(all.text).toContain('按此速度重置时约 60%')
   expect(fable.text).toContain('本周·Fable80% / 时间 50%')
-  expect(fable.text).toContain('按此速度 21h00m 后用满（重置还要 3d12h）')
+  expect(fable.text).toContain('约 21h00m 用满 · 3d12h 后重置')
   expect(opus.text).toContain('本周·Opus5% / 时间 1%')
   expect(opus.text).not.toContain('按此速度')
+  expect(opus.text).not.toContain('用满')
   const tint = (t: string) => (nodes.find((a: any) => a.type === 'Text' && a.text === t) as any)?.props.color
   expect([tint('30%'), tint('80%'), tint('5%')]).toEqual(['success', 'error', 'success'])
   // 输入框那一行只有 5 小时和本周

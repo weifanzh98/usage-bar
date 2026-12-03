@@ -6,13 +6,23 @@ import type { Amounts, HistCycle, Limit, Range, Row, Share, Summary, Tokens, Vie
 // ───────── 可调参数 ─────────
 const LIMIT_WARN = 50 // 限额用量 ≥50% 变黄
 const LIMIT_HIGH = 80 // ≥80% 变红
-const COST_WARN = 5 // 估算费用 ≥$5 变黄
-const COST_HIGH = 20 // ≥$20 变红
+// 金额按“占周额度多少”分四档：不到 1% 白（零头），1% 起绿，5% 起黄，15%（大约一天的额度）起红。
+// 换算比例 = 这一轮已经花的钱 ÷ 这一轮已用的百分比，随数据自动校准
+const QUOTA_GREEN = 1
+const QUOTA_WARN = 5
+const QUOTA_HIGH = 15
+// 没有每周限额的登录方式（按 API 计费）用美元：不到 $1 白，$1 起绿，$10 起黄，$50 起红
+const COST_GREEN = 1
+const COST_WARN = 10
+const COST_HIGH = 50
 const RETAIN_DAYS = 90 // 对话摘要保留多少天（含已删除的对话）
 const ROWS_MAX = 300 // 面板最多列出最近多少个对话；更早的只计入合计
 const SCAN_FILES = 60 // 每轮扫描最多读多少个有变化的记录文件
 const SCAN_BYTES = 48 * 1024 * 1024 // 每轮扫描最多读多少字节
-const PAGE = 10 // 列表每次显示多少个
+// 列表的 limit：0 表示自动——有走势图时默认只列 LIST_FOLDED 个，保证最下面的走势图总能看到，
+// 其余的折进“＋ 其余 N 个”（当前对话总会列出）；按了它就全部列出（ROWS_MAX 个，更早的只计入合计）
+const PAGE = 0
+const LIST_FOLDED = 6
 const WEB_SEARCH_USD = 0.01 // 每次联网搜索的标价（和引擎账本核对过）
 
 // API 标价，美元 / 百万 token：[模型名包含, 输入, 输出, 缓存读取]。靠前的优先匹配。
@@ -54,13 +64,14 @@ const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-5' })
 const summaryA = atom(
   { plugin: 'usage-bar', key: 'summary' } as const,
-  { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0 } as Summary,
-  { shape: 'summary-6' },
+  { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {} } as Summary,
+  { shape: 'summary-7' },
 )
 const viewA = atom(
   { plugin: 'usage-bar', key: 'view' } as const,
   { range: 'today', sort: 'cost', isGrouped: false, folder: null, expanded: 'self', limit: PAGE, chart: 'cycle', chartBack: 0 } as View,
-  { shape: 'view-2' },
+  // limit 的含义改过（0 = 自动折叠）：换标签，丢掉旧版本存下的 limit
+  { shape: 'view-3' },
 )
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
 
@@ -70,13 +81,33 @@ const limitColor = (raw: number) => {
   const p = Math.round(raw)
   return p >= LIMIT_HIGH ? 'error' : p >= LIMIT_WARN ? 'warning' : 'success'
 }
-const costColor = (raw: number) => {
-  const usd = Math.round(raw * 100) / 100
-  return usd >= COST_HIGH ? 'error' : usd >= COST_WARN ? 'warning' : 'success'
+// 白、绿、黄、红四档：零头不上色
+const spendColor = (raw: number, perPct: number | null) => {
+  const [v, green, warn, high] = perPct
+    ? [raw / perPct, QUOTA_GREEN, QUOTA_WARN, QUOTA_HIGH]
+    : [Math.round(raw * 100) / 100, COST_GREEN, COST_WARN, COST_HIGH]
+  return v >= high ? 'error' : v >= warn ? 'warning' : v >= green ? 'success' : undefined
 }
-const SEGMENTS = ['claude', 'suggestion', 'planMode', 'autoAccept', 'ide']
-const segColor = (label: string, i: number) => (label === BG ? 'inactive' : SEGMENTS[i % SEGMENTS.length]!)
+// 份额条和走势图按模型定色：Fable 蓝、Opus 紫、Sonnet / Haiku 绿，同一个模型 effort 越高越深；
+// 后台请求灰、「其他」浅灰；认不出的模型用金色
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+const FAMILIES: [RegExp, string[]][] = [
+  [/fable|mythos/i, ['#A9CBEB', '#86B4E0', '#5B95CF', '#3F7CC0', '#2A64A6']],
+  [/opus/i, ['#CDB9E6', '#B39BD8', '#977BC8', '#7E61B8', '#664A9E']],
+  [/sonnet|haiku/i, ['#B2DBAC', '#8CC585', '#66AE5E', '#4A9A42', '#37802F']],
+]
+const OTHER_MODELS = ['#C9A227', '#D9BC5C', '#A8861A']
+const familyColor = (name: string, effort: string, i: number) => {
+  const fam = FAMILIES.find(([re]) => re.test(name))
+  if (!fam) return OTHER_MODELS[i % OTHER_MODELS.length]!
+  const at = EFFORTS.indexOf(effort.trim().toLowerCase())
+  return fam[1][at < 0 ? 1 : at]!
+}
+const segColor = (label: string, i: number) =>
+  label === BG ? '#8A8A8A' : label === '其他' ? '#BDBDBD' : familyColor(label.split('·')[0] ?? '', label.split('·')[1] ?? '', i)
 const RANGE_KEYS = ['today', 'week', 'month', 'all'] as const
+// 控制区里的范围按钮只写一个字，和排序、分组挤在窄面板的一行里（「周」是近 7 天，不是限额的本周）
+const RANGE_TABS: Record<Range, string> = { today: '日', week: '周', month: '月', all: '全部' }
 const RANGES: [Range, string][] = [
   ['today', '今日'],
   ['week', '7 天'],
@@ -912,7 +943,12 @@ async function scan($: EngineInterface) {
       if (day >= weekFrom) a.week += v
       if (day === today) a.today += v
     }
-    const sum: Summary = { usd: zero(), tok: zero(), pending, since: tightenedTo, failed: false, scannedAt: now, base: 0 }
+    const sum: Summary = { usd: zero(), tok: zero(), pending, since: tightenedTo, failed: false, scannedAt: now, base: 0, days: {} }
+    // 每天的合计只留最近 9 天：一轮限额最长 7 天，够估算换算比例
+    const daysFrom = dayBefore(now, 8)
+    const addDay = (day: string, v: number) => {
+      if (day >= daysFrom) sum.days[day] = (sum.days[day] ?? 0) + v
+    }
     const me = digests.get(selfId)
     if (me && me.snaps.length === 0 && num(me.inherit?.[0]) > 0 && liveStart === me.inherit[0] && num(liveUsd) >= num(me.inherit[1])) {
       sum.base = num(me.inherit[1])
@@ -939,6 +975,7 @@ async function scan($: EngineInterface) {
           output += num(b.output)
           shares.set(key, (shares.get(key) ?? 0) + cost)
           add(usd, day, cost)
+          addDay(day, cost)
           add(tok, day, num(b.input) + num(b.cacheRead) + num(b.output))
         }
       }
@@ -987,6 +1024,7 @@ async function scan($: EngineInterface) {
         if (!(extra >= 0.0005)) return
         bg += extra
         add(usd, day, extra)
+        addDay(day, extra)
       }
       // 后台部分记在哪一天：这一段里最后一条主回复那天；这一段里一条主回复都没有，就记在这一段结束的时候
       for (const snap of dg.snaps) {
@@ -1422,8 +1460,8 @@ const cyclePoints = (c: HistCycle, now: number) => {
   return pts
 }
 
-const TREND_COLORS = ['#6A9BCC', '#7FB069', '#B48EAD', '#C9A227']
-const trendColor = (kind: string, i: number) => (kind === 'seven_day' ? '#D97757' : TREND_COLORS[i % TREND_COLORS.length]!)
+// 「本周（全部模型）」是中性的浅灰；按模型的窗口和份额条同一套模型颜色
+const trendColor = (kind: string, i: number) => (kind === 'seven_day' ? '#D0D0D0' : familyColor(kind.slice(10), 'high', i))
 const trendName = (kind: string) => (kind === 'seven_day' ? '本周' : limitLabel(kind).replace(/^本周·/, ''))
 const WEEKDAYS = '日一二三四五六'
 const hm = (t: number) => {
@@ -1451,17 +1489,17 @@ type TrendSpec = {
 // 画成 SVG：坐标、网格、各窗口的折线、悬停时看每个点的时间和百分比
 const trendSvg = (s: TrendSpec) => {
   const W = 320
-  const H = 176
-  const L = 36
+  const H = 196
+  const L = 44
   const R = W - 8
-  const T = 24
-  const B = H - 22
+  const T = 32
+  const B = H - 28
   const top = Math.max(100, ...s.series.flatMap(x => x.parts.flat().map(p => Math.ceil(p[1] / 10) * 10)))
   const x = (t: number) => L + ((t - s.t0) / (s.t1 - s.t0)) * (R - L)
   const y = (p: number) => B - (p / top) * (B - T)
   const out: string[] = []
   out.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="system-ui, sans-serif" font-size="11">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W * 3}" height="${H * 3}" font-family="system-ui, sans-serif" font-size="14">`,
     `<defs><clipPath id="plot"><rect x="${L}" y="${T - 2}" width="${R - L}" height="${B - T + 4}"/></clipPath></defs>`,
   )
   // 横线和刻度：0、50%、100%（超过 100 时到最高那条）
@@ -1472,31 +1510,31 @@ const trendSvg = (s: TrendSpec) => {
   for (const k of s.ticks) {
     out.push(`<line x1="${f1(x(k.t))}" y1="${T}" x2="${f1(x(k.t))}" y2="${B}" stroke="#888" stroke-opacity="0.12" stroke-width="0.6"/>`)
     const at = k.isLabelCentered ? x(k.t + DAY / 2) : x(k.t)
-    if (at <= R + 1) out.push(`<text x="${f1(at)}" y="${H - 7}" text-anchor="middle" fill="#888">${esc(k.label)}</text>`)
+    if (at <= R + 1) out.push(`<text x="${f1(at)}" y="${H - 8}" text-anchor="middle" fill="#888">${esc(k.label)}</text>`)
   }
   out.push(`<g clip-path="url(#plot)">`)
   if (s.isPaceLine) {
     out.push(`<line x1="${L}" y1="${f1(y(0))}" x2="${R}" y2="${f1(y(100))}" stroke="#888" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="3 3"/>`)
   }
   for (const r of s.resets) {
-    out.push(`<line x1="${f1(x(r.t))}" y1="${T}" x2="${f1(x(r.t))}" y2="${B}" stroke="#D97757" stroke-opacity="0.55" stroke-width="0.8" stroke-dasharray="2 2"/>`)
+    out.push(`<line x1="${f1(x(r.t))}" y1="${T}" x2="${f1(x(r.t))}" y2="${B}" stroke="#999" stroke-opacity="0.6" stroke-width="0.8" stroke-dasharray="2 2"/>`)
   }
   if (s.now > s.t0 && s.now < s.t1) {
-    out.push(`<line x1="${f1(x(s.now))}" y1="${T}" x2="${f1(x(s.now))}" y2="${B}" stroke="#D97757" stroke-opacity="0.35" stroke-width="1"/>`)
+    out.push(`<line x1="${f1(x(s.now))}" y1="${T}" x2="${f1(x(s.now))}" y2="${B}" stroke="#999" stroke-opacity="0.45" stroke-width="1.2"/>`)
   }
   for (const se of s.series) {
     for (const part of se.parts) {
       if (part.length === 0) continue
       const d = part.map(([t, p], i) => `${i === 0 ? 'M' : 'L'}${f1(x(t))} ${f1(y(p))}`).join(' ')
-      if (part.length > 1) out.push(`<path d="${d}" fill="none" stroke="${se.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`)
-      else out.push(`<circle cx="${f1(x(part[0]![0]))}" cy="${f1(y(part[0]![1]))}" r="2.5" fill="${se.color}"/>`)
+      if (part.length > 1) out.push(`<path d="${d}" fill="none" stroke="${se.color}" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>`)
+      else out.push(`<circle cx="${f1(x(part[0]![0]))}" cy="${f1(y(part[0]![1]))}" r="4" fill="${se.color}"/>`)
     }
   }
   if (s.projection) {
     const { from, to } = s.projection
     const main = s.series.find(se => se.kind === 'seven_day') ?? s.series[0]
     out.push(
-      `<path d="M${f1(x(from[0]))} ${f1(y(from[1]))} L${f1(x(to[0]))} ${f1(y(to[1]))}" fill="none" stroke="${main?.color ?? '#888'}" stroke-width="1.4" stroke-dasharray="1 3" stroke-linecap="round"/>`,
+      `<path d="M${f1(x(from[0]))} ${f1(y(from[1]))} L${f1(x(to[0]))} ${f1(y(to[1]))}" fill="none" stroke="${main?.color ?? '#888'}" stroke-width="2" stroke-dasharray="1 4" stroke-linecap="round"/>`,
     )
   }
   out.push(`</g>`)
@@ -1520,9 +1558,9 @@ const trendSvg = (s: TrendSpec) => {
     const inside = se.parts.flat().filter(p => p[0] <= s.t1)
     const last = inside[inside.length - 1]
     const label = `${trendName(se.kind)}${last ? ` ${last[1]}%` : ''}`
-    out.push(`<circle cx="${lx + 4}" cy="11" r="3.5" fill="${se.color}"/>`)
-    out.push(`<text x="${lx + 11}" y="15" fill="#999">${esc(label)}</text>`)
-    lx += 22 + [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e7f ? 11 : 6.5), 0)
+    out.push(`<circle cx="${lx + 5}" cy="13" r="4.5" fill="${se.color}"/>`)
+    out.push(`<text x="${lx + 14}" y="18" fill="#999">${esc(label)}</text>`)
+    lx += 28 + [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e7f ? 14 : 8), 0)
   }
   out.push(`</svg>`)
   return out.join('')
@@ -1610,6 +1648,70 @@ const trendSpecOf = (history: HistCycle[], mode: 'cycle' | 'month', back: number
   }
 }
 
+// ───────── 桌面端的细条：矢量画、圆角，宽度跟着面板走 ─────────
+// 图本身宽 1000，面板比它窄时按比例缩到面板宽，高度跟着缩：面板 350 像素宽时条高大约 6 像素
+const TONES: Record<string, string> = { success: '#57AB5A', warning: '#E0A030', error: '#E5534B' }
+const BAR_W = 1000
+const barSvg = (body: string, h: number) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${BAR_W} ${h}" width="${BAR_W}" height="${h}">${body}</svg>`
+
+// 本周期进度：底槽、已用的部分、时间走到哪的一道竖线
+const paceSvg = (used: number, elapsed: number, tone: string) => {
+  const H = 32
+  const fill = Math.max(used > 0 ? 24 : 0, Math.min(BAR_W, (used / 100) * BAR_W))
+  const mark = Math.min(BAR_W - 4, Math.max(4, elapsed * BAR_W))
+  return barSvg(
+    `<rect x="0" y="10" width="${BAR_W}" height="12" rx="6" fill="#888" fill-opacity="0.22"/>` +
+      (fill > 0 ? `<rect x="0" y="10" width="${f1(fill)}" height="12" rx="6" fill="${TONES[tone] ?? tone}"/>` : '') +
+      `<rect x="${f1(mark - 4)}" y="1" width="8" height="30" rx="4" fill="#BBB"/>`,
+    H,
+  )
+}
+
+// 份额条：各段之间留一道缝，每段两头圆
+const shareSvg = (parts: Share[], total: number) => {
+  const H = 16
+  const GAP = 10
+  const shown = parts.filter(p => p.usd > 0)
+  const room = BAR_W - GAP * Math.max(0, shown.length - 1)
+  let x = 0
+  let body = ''
+  shown.forEach(p => {
+    const w = Math.max(12, (p.usd / total) * room)
+    body += `<rect x="${f1(x)}" y="2" width="${f1(Math.min(w, BAR_W - x))}" height="12" rx="6" fill="${segColor(p.label, parts.indexOf(p))}"/>`
+    x += w + GAP
+  })
+  return barSvg(body, H)
+}
+
+// 每 1% 周额度大约值多少美元：这一轮（重置时间往前 7 天起）已经花的钱 ÷ 这一轮已用的百分比。
+// 一轮开头那天按这一天里落在这一轮的时间比例折算。用量太少（不到 2% 或不到 $5）时估不准，不估
+const usdPerPct = (limits: Limit[], days: Record<string, number>, now: number): number | null => {
+  const l = limits.find(x => x.kind === 'seven_day' && resetsOf(x) > now)
+  if (!l || !(l.percentUsed >= 2)) return null
+  const start = resetsOf(l) - WEEK
+  let usd = 0
+  for (const [day, v] of Object.entries(days ?? {})) {
+    const [y, m, d] = day.split('-').map(Number)
+    if (!y || !m || !d || !isNum(v)) continue
+    const d0 = new Date(y, m - 1, d).getTime()
+    const d1 = Math.min(new Date(y, m - 1, d + 1).getTime(), now)
+    const overlap = d1 - Math.max(d0, start)
+    if (overlap > 0 && d1 > d0) usd += (v * overlap) / (d1 - d0)
+  }
+  return usd >= 5 ? usd / l.percentUsed : null
+}
+
+// 输入框上方那一行的限额颜色：每周窗口按节奏（已用对比时间过了多少，和面板的本周期进度一样），
+// 5 小时等其他窗口按绝对值
+const bandLimitColor = (l: Limit, now: number) => {
+  if (l.kind.startsWith('seven_day')) {
+    const pace = paceOf(l, now)
+    if (pace && pace.elapsed >= 0) return paceColor(pace.used, pace.elapsed, pace.projected)
+  }
+  return limitColor(l.percentUsed)
+}
+
 const lineMeter = (Text: any, percent: number, color: string, cells: number) => {
   const p = Number.isFinite(percent) ? percent : 0
   const filled = Math.max(p >= 1 ? 1 : 0, Math.min(cells, Math.round((p / 100) * cells)))
@@ -1658,7 +1760,7 @@ const shareBar = (Text: any, parts: Share[], total: number, cells: number) => {
 // 顶部的合计格：金额靠字号突出，不套用单个对话的红黄绿阈值（合计几乎总会超过阈值）；
 // 下面一行写这段时间里有几个对话在花钱，比一个巨大的 token 数有用
 const statTile = (Box: any, Text: any, key: string, label: string, usd: number, count: number) => (
-  <Box key={key} flexDirection="column" flexGrow={1} borderStyle="round" borderDimColor paddingX={1}>
+  <Box key={key} flexDirection="column" flexGrow={1} borderStyle="round" borderDimColor paddingX={1} paddingY={0}>
     <Text dimColor size="footnote">
       {label}
     </Text>
@@ -1672,12 +1774,13 @@ const statTile = (Box: any, Text: any, key: string, label: string, usd: number, 
 )
 
 // 详情里的一列 token：上面是名字，下面是数
+// 卡片里排第三层的信息：名字用最小号字，数也是暗的
 const tokenCol = (Box: any, Text: any, label: string, n: number) => (
   <Box key={label} flexDirection="column" flexGrow={1}>
-    <Text dimColor size="footnote">
+    <Text dimColor size="caption">
       {label}
     </Text>
-    <Text size="footnote" tabular>
+    <Text dimColor size="footnote" tabular>
       {fmtTok(n)}
     </Text>
   </Box>
@@ -1685,11 +1788,12 @@ const tokenCol = (Box: any, Text: any, label: string, n: number) => (
 
 // 展开后的详情：这个面板的重心是钱，第一行就是醒目的整场合计，
 // 下面才是所在文件夹、token 和各“模型 · effort”份额。每行都控制在窄面板一行以内
-const sessionDetail = (Box: any, Text: any, r: Row, now: number, cells: number, isTerminal: boolean) => {
+const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells: number, isTerminal: boolean, perPct: number | null) => {
   const parts = r.parts ?? []
   const total = parts.reduce((n, p) => n + p.usd, 0) || 1
   const border = r.isSelf ? { borderColor: 'claude' } : { borderDimColor: true }
   const age = r.isGone ? '已删除' : fmtAgo(now - r.lastAt)
+  const quota = perPct ? `周额度 ${fmtPct(r.usd.all / perPct)}%` : ''
   // 份额那几行是小号字。终端里一个字符就是一格，量得准；桌面端的小号字比估宽用的正文字号窄，
   // 实际放得下的比估出来的多，所以放宽一些，只在明显放不下时才动手
   const small = (s: string) => widthOf(s, isTerminal) * (isTerminal ? 1 : 0.86)
@@ -1704,22 +1808,33 @@ const sessionDetail = (Box: any, Text: any, r: Row, now: number, cells: number, 
     return { label, figure }
   }
   return (
-    <Box flexDirection="column" borderStyle="round" paddingX={1} {...border}>
+    <Box flexDirection="column" borderStyle="round" paddingX={1} paddingY="sm" {...border}>
       <Box flexDirection="row" justifyContent="space-between" gap={1}>
-        <Text weight="semibold">整场合计</Text>
-        <Text size="heading" weight="semibold" tabular color={costColor(r.usd.all)}>
+        {/* 累计的金额几乎总是很大，不再用红黄绿；小字写它一共相当于多少周额度 */}
+        <Text dimColor size="footnote">
+          整场合计
+        </Text>
+        <Text size="heading" weight="semibold" tabular>
           ≈{fmtUsd(r.usd.all)}
         </Text>
       </Box>
+      {/* 第二行全是暗的小字：文件夹 · 多久以前，右边是相当于多少周额度 */}
       <Box flexDirection="row" justifyContent="space-between" gap={1}>
-        <Text dimColor size="footnote">
-          {clip(r.folder, cells - 1 - widthOf(age, isTerminal), isTerminal)}
-        </Text>
-        <Text dimColor size="footnote">
-          {age}
-        </Text>
+        <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
+          <Text dimColor size="caption">
+            {clip(r.folder, cells - 1 - widthOf(age, isTerminal) - (quota ? widthOf(quota, isTerminal) + 1 : 0), isTerminal)}
+          </Text>
+          <Text dimColor size="caption">
+            {age}
+          </Text>
+        </Box>
+        {quota ? (
+          <Text dimColor size="caption">
+            {quota}
+          </Text>
+        ) : null}
       </Box>
-      <Box flexDirection="row" gap={1}>
+      <Box flexDirection="row" gap={1} marginTop="xs">
         {tokenCol(Box, Text, '输出', r.output)}
         {tokenCol(Box, Text, '输入', r.input)}
         {tokenCol(Box, Text, '缓存读', r.cacheRead)}
@@ -1729,17 +1844,35 @@ const sessionDetail = (Box: any, Text: any, r: Row, now: number, cells: number, 
           含 {r.sides} 个旁支提问
         </Text>
       ) : null}
-      {parts.length > 0 ? shareBar(Text, parts, total, cells) : null}
+      {parts.length > 0 ? (
+        Svg ? (
+          <Box key="share-gap" marginTop="sm" marginBottom="xs">
+          <Svg
+            key="share"
+            source={shareSvg(parts, total)}
+            alt={parts.map(p => `${p.label} ${fmtPct((p.usd / total) * 100)}%`).join('，')}
+          />
+          </Box>
+        ) : (
+          shareBar(Text, parts, total, cells)
+        )
+      ) : null}
+      {/* 份额：占一成以上的是主角，名字和金额用正常亮度、占比暗一些；零碎的几项整行变暗 */}
       {parts.map((p, i) => {
         const { label, figure } = partRow(p)
+        const isMinor = p.usd / total < 0.1
+        const cut = figure.indexOf(' · ')
+        const pct = cut >= 0 ? figure.slice(0, cut + 3) : ''
+        const usd = cut >= 0 ? figure.slice(cut + 3) : figure
         return (
           <Box key={`part-${i}`} flexDirection="row" justifyContent="space-between" gap={1}>
-            <Text size="footnote">
+            <Text size="footnote" dimColor={isMinor}>
               <Text color={segColor(p.label, i)}>● </Text>
               {label}
             </Text>
-            <Text size="footnote" dimColor tabular>
-              {figure}
+            <Text size="footnote" tabular>
+              {pct ? <Text dimColor>{pct}</Text> : null}
+              <Text dimColor={isMinor}>{usd}</Text>
             </Text>
           </Box>
         )
@@ -1912,8 +2045,8 @@ export const register: Register = on => {
           ) : (
             <Text key={`${l.kind}-${i}`}>
               <Text dimColor>{limitLabel(l.kind)} </Text>
-              {lineMeter(Text, l.percentUsed, limitColor(l.percentUsed), 8)}
-              <Text color={limitColor(l.percentUsed)} weight="semibold" tabular>
+              {lineMeter(Text, l.percentUsed, bandLimitColor(l, now), 8)}
+              <Text color={bandLimitColor(l, now)} weight="semibold" tabular>
                 {' '}
                 {fmtPct(l.percentUsed)}%
               </Text>
@@ -1925,7 +2058,7 @@ export const register: Register = on => {
         <Text>
           <Text dimColor>本对话 </Text>
           {usd !== null ? (
-            <Text weight="semibold" tabular color={costColor(usd)}>
+            <Text weight="semibold" tabular color={spendColor(usd, usdPerPct(limits, sum.days, now))}>
               ≈{fmtUsd(usd)}
             </Text>
           ) : null}
@@ -1979,6 +2112,7 @@ export const register: Register = on => {
       .filter(l => l.kind === 'seven_day' || l.kind.startsWith('seven_day_'))
       .map(l => ({ l, pace: paceOf(l, now) }))
     const trend = trendSpecOf(await read($, historyA), view.chart, view.chartBack, now, await read($, limitsA))
+    const perPct = usdPerPct(await read($, limitsA), sum.days, now)
     // 按钮按下时才算：change 拿到的是当下的视图，不是这一帧画出来时的那份，
     // 所以连按两下“其余”会多出两页，而不是一页
     const applyView = async (change: (v: View) => Partial<View>) => {
@@ -2031,14 +2165,14 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Text>
             <Text dimColor>今日 </Text>
-            <Text weight="semibold" color={costColor(sum.usd.today)}>
+            <Text weight="semibold">
               ≈{fmtUsd(sum.usd.today)}
             </Text>
           </Text>
           {top.slice(0, 4).map(r => (
             <Text key={r.id}>
               <Text dimColor={!r.isSelf}>{clip(r.title, 14, isTerminal)} </Text>
-              <Text color={costColor(r.usd.today)}>≈{fmtUsd(r.usd.today)}</Text>
+              <Text color={spendColor(r.usd.today, perPct)}>≈{fmtUsd(r.usd.today)}</Text>
             </Text>
           ))}
           {top.length > 4 ? <Text dimColor>… 另有 {top.length - 4} 个</Text> : null}
@@ -2077,8 +2211,19 @@ export const register: Register = on => {
     const folder = view.isGrouped ? view.folder : null
     const isFolderList = view.isGrouped && folder === null
     const list = (folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort)
-    const shown = list.slice(0, view.limit)
-    const rest = list.slice(view.limit)
+    const unlistedRows = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
+    // 自动折叠：有走势图时默认只列 LIST_FOLDED 个，保证最下面的走势图露在面板里
+    const fitCount = trend ? LIST_FOLDED : list.length
+    const cap = view.limit > 0 ? view.limit : fitCount
+    let shown = list.slice(0, cap)
+    let rest = list.slice(cap)
+    // 当前对话排在折叠区里时，把它换上来（占最后一个位置），它的详情卡照样默认展开
+    const selfAt = rest.findIndex(r => r.isSelf)
+    if (selfAt >= 0 && cap > 0) {
+      const me = rest[selfAt]!
+      rest = [...shown.slice(cap - 1), ...rest.filter((_, i) => i !== selfAt)]
+      shown = [...shown.slice(0, cap - 1), me]
+    }
     const restUsd = rest.reduce((n, r) => n + r.usd[range], 0)
     // 超出列表上限、只计入合计的更早对话；点进某个文件夹时不显示这一行
     const unlisted = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
@@ -2092,9 +2237,9 @@ export const register: Register = on => {
 
         {/* 本周期进度：每个每周窗口已用多少、时间过了多少，按现在的速度到重置时大约会到多少 */}
         {weekly.length > 0 ? (
-          <Box key="pace" flexDirection="column">
+          <Box key="pace" flexDirection="column" gap="sm">
             {weekly.map(({ l, pace }) => (
-              <Box key={`pace-${l.kind}`} flexDirection="column">
+              <Box key={`pace-${l.kind}`} flexDirection="column" gap="xs">
                 <Box flexDirection="row" justifyContent="space-between" gap={1}>
                   <Text dimColor>{limitLabel(l.kind)}</Text>
                   {pace ? (
@@ -2108,14 +2253,22 @@ export const register: Register = on => {
                     <Text dimColor>已重置</Text>
                   )}
                 </Box>
-                {pace && pace.elapsed >= 0
-                  ? paceMeter(Text, pace.used, pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected), cells + 4)
-                  : null}
+                {pace && pace.elapsed >= 0 ? (
+                  Svg ? (
+                    <Svg
+                      key={`meter-${l.kind}`}
+                      source={paceSvg(pace.used, pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected))}
+                      alt={`已用 ${fmtPct(pace.used)}%，时间过了 ${Math.round(pace.elapsed * 100)}%`}
+                    />
+                  ) : (
+                    paceMeter(Text, pace.used, pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected), cells + 4)
+                  )
+                ) : null}
                 {pace && pace.projected !== null ? (
                   <Text dimColor size="footnote">
                     {pace.fullAt > 0
-                      ? `按此速度 ${fmtLeft(new Date(pace.fullAt).toISOString(), now)} 后用满（重置还要 ${fmtLeft(l.resetsAt, now)}）`
-                      : `按此速度，重置时约 ${Math.round(pace.projected)}%`}
+                      ? `约 ${fmtLeft(new Date(pace.fullAt).toISOString(), now)} 用满 · ${fmtLeft(l.resetsAt, now)} 后重置`
+                      : `按此速度重置时约 ${Math.round(pace.projected)}%`}
                   </Text>
                 ) : null}
               </Box>
@@ -2123,42 +2276,42 @@ export const register: Register = on => {
           </Box>
         ) : null}
 
-        {/* 控制区用无边框的文字按钮，四个范围能排在窄面板的一行里 */}
-        <Box flexDirection="column">
-          <Box flexDirection="row" gap={2}>
-            {RANGES.map(([key, label]) =>
-              range === key ? (
-                <Button key={`range-${key}`} plain onPress={() => setView(() => ({ range: key, limit: PAGE }))}>
-                  <Text weight="semibold" color="claude" underline>
-                    {label}
+        {/* 控制区：四个范围、排序、分组排在一行。桌面端的按钮自带内边距，用小一号的字才放得下；
+            面板窄到还放不下时排序和分组另起一行 */}
+        <Box flexDirection="row" justifyContent="space-between" columnGap={1} flexWrap="wrap">
+          <Box flexDirection="row" gap="xs">
+            {RANGES.map(([key]) => (
+              <Button key={`range-${key}`} plain onPress={() => setView(() => ({ range: key, limit: PAGE }))}>
+                {range === key ? (
+                  <Text size="footnote" weight="semibold" underline>
+                    {RANGE_TABS[key]}
                   </Text>
-                </Button>
-              ) : (
-                <Button
-                  key={`range-${key}`}
-                  plain
-                  dimColor
-                  label={label}
-                  onPress={() => setView(() => ({ range: key, limit: PAGE }))}
-                />
-              ),
-            )}
+                ) : (
+                  <Text size="footnote" dimColor>
+                    {RANGE_TABS[key]}
+                  </Text>
+                )}
+              </Button>
+            ))}
           </Box>
-          <Box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Button
-              key="sort"
-              plain
-              dimColor
-              label={view.sort === 'cost' ? '⇅ 按费用' : '⇅ 按最近'}
-              onPress={() => setView(v => ({ sort: v.sort === 'cost' ? 'recent' : 'cost' }))}
-            />
-            <Button
-              key="group"
-              plain
-              dimColor
-              label={view.isGrouped ? '▤ 按文件夹' : '▤ 不分组'}
-              onPress={() => setView(v => ({ isGrouped: !v.isGrouped, folder: null, limit: PAGE }))}
-            />
+          <Box flexDirection="row" gap="xs">
+            <Button key="sort" plain onPress={() => setView(v => ({ sort: v.sort === 'cost' ? 'recent' : 'cost' }))}>
+              <Text size="footnote" dimColor>
+                {view.sort === 'cost' ? '费用' : '最近'}
+              </Text>
+            </Button>
+            {/* 分组开着时和选中的范围一样用强调色 */}
+            <Button key="group" plain onPress={() => setView(v => ({ isGrouped: !v.isGrouped, folder: null, limit: PAGE }))}>
+              {view.isGrouped ? (
+                <Text size="footnote" weight="semibold" underline>
+                  分组
+                </Text>
+              ) : (
+                <Text size="footnote" dimColor>
+                  分组
+                </Text>
+              )}
+            </Button>
           </Box>
         </Box>
 
@@ -2192,7 +2345,7 @@ export const register: Register = on => {
                   />
                 </Box>
                 <Box flexShrink={0}>
-                  <Text weight="semibold" tabular color={costColor(f.usd)}>
+                  <Text weight="semibold" tabular color={spendColor(f.usd, perPct)}>
                     ≈{fmtUsd(f.usd)}
                   </Text>
                 </Box>
@@ -2214,7 +2367,7 @@ export const register: Register = on => {
               const arrow = isOpen ? '▾ ' : '▸ '
               const name = clip(r.title, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`), isTerminal) + tag
               return (
-                <Box key={`row-${r.id}`} flexDirection="column">
+                <Box key={`row-${r.id}`} flexDirection="column" gap="xs">
                   <Box flexDirection="row" justifyContent="space-between" gap={1}>
                     <Box {...squeezable}>
                       {/* 当前对话不另写“当前”两个字（窄面板里太占地方），箭头用强调色标出来 */}
@@ -2232,13 +2385,13 @@ export const register: Register = on => {
                       </Button>
                     </Box>
                     <Box flexShrink={0}>
-                      <Text weight="semibold" tabular color={costColor(r.usd[range])}>
+                      <Text weight="semibold" tabular color={spendColor(r.usd[range], perPct)}>
                         ≈{fmtUsd(r.usd[range])}
                       </Text>
                     </Box>
                   </Box>
                   {isOpen
-                    ? sessionDetail(Box, Text, r, now, cells, isTerminal)
+                    ? sessionDetail(Box, Text, Svg, r, now, cells, isTerminal, perPct)
                     : null}
                 </Box>
               )
@@ -2251,7 +2404,7 @@ export const register: Register = on => {
             plain
             dimColor
             label={`＋ 其余 ${rest.length} 个 · ≈${fmtUsd(restUsd)}`}
-            onPress={() => setView(v => ({ limit: v.limit + PAGE }))}
+            onPress={() => setView(() => ({ limit: ROWS_MAX }))}
           />
         ) : null}
 
@@ -2278,9 +2431,10 @@ export const register: Register = on => {
 
         {/* 用量走势：每个每周窗口的实测百分比，看一轮或一个月，可以往前翻 */}
         {trend ? (
-          <Box key="trend" flexDirection="column">
+          <Box key="trend" flexDirection="column" gap="xs">
             <Box flexDirection="row" justifyContent="space-between" gap={1}>
-              <Box flexDirection="row" gap={2}>
+              {/* 不另加间距：桌面端的按钮自带边距，再加就隔得太开 */}
+              <Box flexDirection="row">
                 {(
                   [
                     ['cycle', '周期'],
@@ -2289,7 +2443,7 @@ export const register: Register = on => {
                 ).map(([m, label]) =>
                   view.chart === m ? (
                     <Button key={`chart-${m}`} plain onPress={() => setView(() => ({ chart: m, chartBack: 0 }))}>
-                      <Text weight="semibold" color="claude" underline>
+                      <Text weight="semibold" underline>
                         {label}
                       </Text>
                     </Button>

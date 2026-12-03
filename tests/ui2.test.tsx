@@ -181,8 +181,7 @@ test('排序写不进存档时只改这边的显示：过了同步也不会被�
   w.store.set('pane', 'full')
   w.store.set('prefs', stored)
   await start($, w)
-  await press($, 'more')
-  expect((await look($)).rows.length).toBe(20)
+  expect((await look($)).rows.length).toBe(26)
 
   w.failSets.add('prefs')
   await press($, 'sort')
@@ -190,7 +189,7 @@ test('排序写不进存档时只改这边的显示：过了同步也不会被�
   for (const wait of [0, 5_000, 60_000]) {
     await w.clock.advance(wait)
     const v = await look($)
-    expect([v.label('sort'), v.rows.length, w.store.get('prefs')]).toEqual(['⇅ 按最近', 20, stored])
+    expect([v.label('sort'), v.rows.length, w.store.get('prefs')]).toEqual(['最近', 26, stored])
   }
 
   // 存档又能写了，别的对话把范围改成 7 天：这边 5 秒内跟上，排序也回到存档里的按费用
@@ -198,7 +197,7 @@ test('排序写不进存档时只改这边的显示：过了同步也不会被�
   w.store.set('prefs', { range: 'week', sort: 'cost', isGrouped: false })
   await w.clock.advance(5_000)
   const v = await look($)
-  expect([v.label('sort'), v.rows.length]).toEqual(['⇅ 按费用', 10])
+  expect([v.label('sort'), v.rows.length]).toEqual(['费用', 26])
   expect(JSON.stringify((await draw($, PANE)).find(a => a.key === 'range-week'))).toContain('underline')
   // 写不进去只是悄悄退回到“只改这边”，不往对话里报错
   expect(w.logs).toEqual([])
@@ -219,7 +218,6 @@ test('点进文件夹以后别的对话关了分组，这边没等同步就按�
     await press($, 'group')
     await press($, 'open-甲项目')
     await note()
-    await press($, 'more')
     // 别的对话把分组关了；这边还没到 5 秒一次的同步就按了一下
     w.store.set('prefs', { ...(w.store.get('prefs') as object), isGrouped: false })
     await press($, key)
@@ -229,12 +227,12 @@ test('点进文件夹以后别的对话关了分组，这边没等同步就按�
     await note()
   }
   // 不分组就是 26 个对话全列、回到第一页：没有“← 全部文件夹”，“其余”是 16 个（按最近排：对话 11–25 和本对话）
-  const all = ['▤ 不分组', false, '＋ 其余 16 个 · ≈$270.10']
+  const all = ['分组', false, undefined]
   expect(seen).toEqual([
-    ['▤ 按文件夹', true, '＋ 其余 5 个 · ≈$15.00'],
+    ['分组', true, undefined],
     all,
     all,
-    ['▤ 按文件夹', true, '＋ 其余 5 个 · ≈$65.00'],
+    ['分组', true, undefined],
     all,
     all,
   ])
@@ -255,16 +253,16 @@ test('按键一下一下排着队处理：同时按两下排序（或分组）�
     seen.push([v.label('sort'), v.label('group'), w.store.get('prefs')])
   }
   expect(seen).toEqual([
-    ['⇅ 按费用', '▤ 不分组', { range: 'today', sort: 'cost', isGrouped: false }],
-    ['⇅ 按费用', '▤ 不分组', { range: 'today', sort: 'cost', isGrouped: false }],
-    ['⇅ 按最近', '▤ 按文件夹', { range: 'today', sort: 'recent', isGrouped: true }],
+    ['费用', '分组', { range: 'today', sort: 'cost', isGrouped: false }],
+    ['费用', '分组', { range: 'today', sort: 'cost', isGrouped: false }],
+    ['最近', '分组', { range: 'today', sort: 'recent', isGrouped: true }],
   ])
 
   // 现在是文件夹列表。同时按“▤”（关掉分组）和上一帧画出来的文件夹“甲项目”：关分组排在前面，
   // 后到的那一下把文件夹记进了画面状态，可不分组时它不作数：照样列全部 26 个对话，没有“← 全部文件夹”
   await press($, 'group', 'open-甲项目')
   const v = await look($)
-  expect([v.label('group'), v.buttonKeys.includes('back'), v.label('more')]).toEqual(['▤ 不分组', false, '＋ 其余 16 个 · ≈$270.10'])
+  expect([v.label('group'), v.buttonKeys.includes('back'), v.label('more')]).toEqual(['分组', false, undefined])
 })
 
 // ───────── 展开的详情卡片：每一行都不超过卡片的宽度 ─────────
@@ -434,9 +432,8 @@ test('999,500 个 token 起写成 1.0M：那一行和详情里都不会出现“
  * 四个限额窗口、四个对话（最后一个是本对话）各给一个数，看它们画成什么颜色：
  * 那一行里每个窗口的百分比、那一行里本对话的金额、面板里每个带颜色的金额
  */
-const tints = async ($: any, on: On, percents: number[], outputs: number[]) => {
+const tints = async ($: any, on: On, percents: number[], outputs: number[], kinds = ['five_hour', 'other_a', 'other_b', 'other_c']) => {
   const w = world(on, { now: NOW, self: SELF })
-  const kinds = ['five_hour', 'seven_day', 'other_a', 'other_b']
   w.state.rateLimits = percents.map((percentUsed, i) => ({ kind: kinds[i]!, percentUsed, resetsAt: iso(NOW + 3 * HOUR) }))
   outputs.forEach((output, i) => {
     const id = i === outputs.length - 1 ? SELF : sid(i)
@@ -449,19 +446,37 @@ const tints = async ($: any, on: On, percents: number[], outputs: number[]) => {
     ),
   ]
   const bandAll = await draw($, BAND)
-  return { limits: tinted(bandAll, /^(<1|\d+)%$/), own: tinted(bandAll, /^≈\$/), amounts: tinted(await draw($, PANE), /^≈\$/) }
+  const pane = await draw($, PANE)
+  return {
+    limits: tinted(bandAll, /^(<1|\d+)%$/),
+    own: tinted(bandAll, /^≈\$/),
+    amounts: tinted(pane, /^≈\$/),
+    texts: pane.filter((a: any) => a.type === 'Text').map((a: any) => a.text as string),
+  }
 }
-// README 写的三档：限额低于 50% 绿、50%–80% 黄、80% 以上红；费用 $5 起黄、$20 起红
+// 没有每周限额（按 API 计费）时：限额低于 50% 绿、50%–80% 黄、80% 以上红；金额不到 $1 不上色、$1 起绿、$10 起黄、$50 起红
 const THREE_TIERS = {
   limits: ['49% success', '50% warning', '79% warning', '80% error'],
-  own: ['≈$20.00 error'],
-  // 面板按费用排：本对话那一行（展开的整场合计也是这个数、这个颜色）在最前
-  amounts: ['≈$20.00 error', '≈$19.99 warning', '≈$5.00 warning', '≈$4.99 success'],
+  own: ['≈$50.00 error'],
+  // 面板按费用排；整场合计不上色
+  amounts: ['≈$50.00 error', '≈$49.99 warning', '≈$10.00 warning', '≈$9.99 success'],
 }
+const noTexts = ({ texts, ...rest }: any) => rest
 
-test('颜色跟着显示出来的数走：49.6% 写成 50% 就是黄的、79.6% 写成 80% 就是红的；$4.996 写成 $5.00 是黄的、$19.996 写成 $20.00 是红的', async ($, on) => {
-  // 原始读数带一位小数；输出 token 数凑出 $4.994 / $4.996 / $19.994 / $19.996
-  expect(await tints($, on, [49.4, 49.6, 79.4, 79.6], [249_700, 249_800, 999_700, 999_800])).toEqual(THREE_TIERS)
+test('颜色跟着显示出来的数走：49.6% 写成 50% 就是黄的、79.6% 写成 80% 就是红的；$9.996 写成 $10.00 是黄的、$49.996 写成 $50.00 是红的', async ($, on) => {
+  // 原始读数带一位小数；输出 token 数凑出 $9.994 / $9.996 / $49.994 / $49.996
+  expect(noTexts(await tints($, on, [49.4, 49.6, 79.4, 79.6], [499_700, 499_800, 2_499_700, 2_499_800]))).toEqual(THREE_TIERS)
+})
+
+test('有每周限额时金额按占周额度多少分四档：不到 1% 白、1% 起绿、5% 起黄、15% 起红；整场合计写明相当于多少周额度', async ($, on) => {
+  // 这一轮已用 20%，一共花了 $20：每 1% 值 $1。四个对话 $0.50 / $2 / $7.50 / $10（本对话）……
+  // 本对话 $10 = 10%（黄）；$7.50 黄；$2 绿；$0.50 白
+  const v = await tints($, on, [20], [25_000, 100_000, 375_000, 500_000], ['seven_day'])
+  expect(v.amounts).toEqual(['≈$10.00 warning', '≈$7.50 warning', '≈$2.00 success'])
+  expect(v.own).toEqual(['≈$10.00 warning'])
+  expect(v.texts.some((t: string) => t.includes('周额度 10%'))).toBe(true)
+  // 本周 20%、时间过了 98%：节奏很慢，绿
+  expect(v.limits).toEqual(['20% success'])
 })
 
 // ───────── 截成半个的表情 ─────────
@@ -573,8 +588,8 @@ test('30 天和全部这两个范围另起一行写合计：认的是金额，�
   expect(totals).toEqual({ today: [false, false], week: [false, false], month: [true, false], all: [false, true] })
 })
 
-test('三档颜色的分界：限额 49% 绿、50% 和 79% 黄、80% 红；费用 $4.99 绿、$5 和 $19.99 黄、$20 红', async ($, on) => {
-  expect(await tints($, on, [49, 50, 79, 80], [249_500, 250_000, 999_500, 1_000_000])).toEqual(THREE_TIERS)
+test('颜色的分界：限额 49% 绿、50% 和 79% 黄、80% 红；没有每周限额时金额 $9.99 绿、$10 和 $49.99 黄、$50 红', async ($, on) => {
+  expect(noTexts(await tints($, on, [49, 50, 79, 80], [499_500, 500_000, 2_499_500, 2_500_000]))).toEqual(THREE_TIERS)
 })
 
 test('超过列表上限的更早对话不单列，另起一行写出它们的合计', async ($, on) => {

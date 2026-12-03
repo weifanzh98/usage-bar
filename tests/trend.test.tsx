@@ -18,7 +18,8 @@ const setup = async ($: any, on: any) => {
 const chart = async ($: any, surface: 'desktop' | 'terminal' = 'desktop') => {
   const ui = await $.ui.mount({ ...PANE, surface })
   const box = await ui.find({ key: 'trend' })
-  const svg = (await ui.findAll({})).find((a: any) => a.type === 'Svg') as any
+  // 走势图是带坐标裁剪区的那张图（进度条也是矢量图）
+  const svg = (await ui.findAll({})).find((a: any) => a.type === 'Svg' && String(a.props.source).includes('clipPath')) as any
   // 图的替代文字以选中的那一段开头，比如 11/29–12/6 或 2026年11月
   const label = (svg?.props.alt as string | undefined)?.split(' ')[0]
   await ui.unmount()
@@ -79,12 +80,14 @@ test('面板最下方的走势图：这一轮的折线、均匀线、按此速�
   const fmt = (t: number) => `${new Date(t).getMonth() + 1}/${new Date(t).getDate()}`
   expect(c.label).toBe(`${fmt(start0)}–${fmt(reset)}`)
   // 两个窗口各一条线，图例写着最后的百分比
-  expect(c.source).toContain('stroke="#D97757"')
+  // 「本周」是中性的浅灰，Fable 是蓝色
+  expect(c.source).toContain('stroke="#D0D0D0"')
+  expect(c.source).toContain('stroke="#5B95CF"')
   expect(c.source).toContain('本周 30%')
   expect(c.source).toContain('Fable 30%')
   // 均匀线和预测
   expect(c.source).toContain('stroke-dasharray="3 3"')
-  expect(c.source).toContain('stroke-dasharray="1 3"')
+  expect(c.source).toContain('stroke-dasharray="1 4"')
   // 悬停能看到每个点
   expect(c.source).toContain('<title>')
   expect(c.source).toContain('本周 15%')
@@ -117,7 +120,7 @@ test('往前翻一轮；切到月视图，重置处标出那一轮最后到了�
   await press($, 'trend-older')
   const older = await chart($)
   expect(older.source).toContain('本周 77%')
-  expect(older.source).not.toContain('stroke-dasharray="1 3"')
+  expect(older.source).not.toContain('stroke-dasharray="1 4"')
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ key: 'trend-newer' })).toBeTruthy()
   expect(await ui.find({ key: 'trend-older' })).toBeFalsy()
@@ -141,4 +144,38 @@ test('没有任何记录、也没有每周窗口时不画走势图', async ($, o
   await start($, w)
   await w.clock.advance(6_000)
   expect((await chart($)).isShown).toBe(false)
+})
+
+test('有走势图时列表默认只列 6 个，当前对话排在后面也会换上来并展开；按“其余”全部列出', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  // 本对话最便宜，按费用排在最后
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 1_000 })))
+  const reset = NOW + 84 * HOUR
+  for (let i = 0; i < 20; i++) {
+    const id = `eeeeeeee-0000-0000-0000-${String(i).padStart(12, '0')}`
+    w.put('proj-b', `${id}.jsonl`, line(asst(id, `x${i}`, NOW - 2 * HOUR, { output: 10_000 * (i + 1) })))
+  }
+  w.store.set('history', [{ kind: 'seven_day', r: reset, seen: NOW - HOUR, p: [1440, 15] }])
+  w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 20, resetsAt: at(reset) }]
+  await start($, w)
+  await w.clock.advance(6_000)
+  const rowsOf = async () => {
+    const ui = await $.ui.mount(PANE)
+    const all = await ui.findAll({})
+    await ui.unmount()
+    const toggles = all.filter((a: any) => a.type === 'Button' && String(a.key).startsWith('toggle-'))
+    return {
+      rows: toggles.length,
+      last: String(toggles.at(-1)?.key),
+      hasCard: all.some((a: any) => a.type === 'Text' && a.text === '整场合计'),
+      hasMore: all.some((a: any) => a.type === 'Button' && a.key === 'more'),
+    }
+  }
+  expect(await rowsOf()).toEqual({ rows: 6, last: `toggle-${SELF}`, hasCard: true, hasMore: true })
+  await press($, 'more')
+  expect((await rowsOf()).rows).toBe(21)
+  // 换个范围又回到默认的 6 个
+  await press($, 'range-week')
+  expect((await rowsOf()).rows).toBe(6)
+  expect(w.logs).toEqual([])
 })

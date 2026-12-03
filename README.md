@@ -19,19 +19,21 @@ Everything is computed locally from the transcripts Claude Code already writes. 
 
 | Item | Meaning |
 | --- | --- |
-| `5 小时` / `本周` | 5-hour window and weekly window (all models). Per-model windows are in the pane. Green below 50 %, yellow from 50 %, red from 80 %. `↻` is the time until reset. |
-| `本对话` | Estimated cost of this conversation (bold; yellow from $5, red from $20) and its output tokens. |
+| `5 小时` / `本周` | 5-hour window and weekly window (all models). Per-model windows are in the pane. The 5-hour window is green below 50 %, yellow from 50 %, red from 80 %; the weekly window is colored by pace, as in the pane. `↻` is the time until reset. |
+| `本对话` | Estimated cost of this conversation and its output tokens. Bold; colored by how much of your weekly limit it amounts to: plain below 1 %, green from 1 %, yellow from 5 %, red from 15 % (about a day's worth). The rate is this cycle's spend divided by this cycle's percentage, so it calibrates itself. Without a weekly limit (API billing): plain below $1, green from $1, yellow from $10, red from $50. |
 | `今日` | Estimated cost of all conversations today (dimmed, for reference). |
 
-> The UI text is in Chinese. The thresholds, page size and retention period are constants at the top of `hooks/register.tsx`.
+> The UI text is in Chinese. The thresholds, list length and retention period are constants at the top of `hooks/register.tsx`.
 
 ### Conversation usage pane
 
 Open or close it with `/usage-all` (`/usage-all mini` opens a small widget instead). The toggle applies to every open conversation.
 
 - Tiles for **today** and **last 7 days**.
-- **This week's pace** — for each weekly window (all models and per-model): percentage used against the share of the week already elapsed, on a bar with a marker at the even-pace point. Green while on pace, yellow when more than 10 points ahead, red when the current pace would use it up before the reset. From the second day on it also shows a projection, e.g. `按此速度，重置时约 63%` (≈ 63 % at reset) or `按此速度 21h00m 后用满` (used up in 21 h).
-- Range tabs: today / 7 days / 30 days / all; sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
+- **This week's pace** — for each weekly window (all models and per-model): percentage used against the share of the week already elapsed, on a bar with a marker at the even-pace point. Green while on pace, yellow when more than 10 points ahead, red when the current pace would use it up before the reset. From the second day on it also shows a projection, e.g. `按此速度重置时约 63%` (≈ 63 % at reset) or `约 21h00m 用满 · 3d12h 后重置` (used up in 21 h, resets in 3 d 12 h).
+- Amounts in the list follow the same rule as `本对话`. The whole total in an expanded row is never colored; it shows its share of a week's limit instead (`周额度 22%`). The share bar and the trend chart color by model: Fable blue, Opus purple, Sonnet / Haiku green, darker for higher effort; background requests grey. The accent color marks only the current conversation.
+- The list shows 6 conversations by default (the current one always among them) so the trend chart at the bottom stays in view; `＋ 其余 N 个` lists the rest.
+- Range tabs (`日` today, `周` 7 days, `月` 30 days, `全部` all); sort by cost or by most recent; optionally group by folder (the same folders as the app's sidebar).
 - Each row is one conversation; expand it to see its **whole total**, folder, last activity, input / output / cache-read tokens, and a share bar by *model · effort*, including **background requests** (see below).
 - Side chats (`/btw`) are folded into the conversation they came from.
 - **Usage trend** at the bottom — a line chart of each weekly window's measured percentage. `周期` shows one reset cycle (with the even-pace diagonal and, for the current cycle, a dotted line to where the current pace ends), `月` shows a month with each reset marked and the peak it reached; `‹ ›` steps back and forward. Hover a point to see its time and value. Only real readings are drawn: the mod stores a point whenever a window's whole percentage changes, so the chart starts empty and fills in from the day you install it (kept for 400 days). In a terminal it is a row of block characters per window.
