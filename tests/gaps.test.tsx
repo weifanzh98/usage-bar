@@ -447,7 +447,6 @@ test('两轮扫描之间过了本地零点：30 秒一次的定时器发现换�
   w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm1', late.getTime() - HOUR, OUT1)), late.getTime() - HOUR)
   await start($, w)
   expect((await paneRow($, SELF)).today).toBe(1)
-  expect(await bandText($)).toContain('今日 ≈$1.00')
 
   await w.clock.advance(61_000)
   const row = await paneRow($, SELF)
@@ -473,7 +472,7 @@ test('引擎推来新的用量（session.measure）：那一行马上换成新�
     changed: ['context', 'rateLimits', 'cost'],
   })
   const text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 42% ↻ 1h59m')
+  expect(text).toContain('5 小时 ━━━━━━━━ 42% ↻ 1小时59分')
   expect(text).toContain('本对话 ≈$4.20')
   expect(text).not.toContain('等待首次响应')
   expect((w.store.get('limits') as any).list).toEqual([{ kind: 'five_hour', percentUsed: 42, resetsAt }])
@@ -511,7 +510,7 @@ test('一个回合结束（turn.complete）：主对话的回合马上重新扫�
   // 主对话的回合结束：马上扫描，面板和那一行都换成记录里的数
   await turn()
   expect((await paneRow($, SELF)).usd).toBe(1)
-  expect(await bandText($)).toContain('本对话 ≈$1.00 · 输出 50k')
+  expect(await bandText($)).toContain('本对话 ≈$1.00输出 50k输入 0缓存读 0')
 })
 
 test('长回合进行中本对话的实时费用涨了：60 秒一次的刷新发现后马上重扫，面板和那一行不用等到 2 分钟', async ($, on) => {
@@ -548,7 +547,6 @@ test('$.state 被清空（/clear 之后）：5 秒内把限额、费用、各对
     const text = await bandText($)
     expect(text).toContain('5 小时 ━━━━━━━━ 33%')
     expect(text).toContain('本对话 ≈$1.50')
-    expect(text).toContain('今日 ≈$1.00')
     expect((await paneRow($, OTHER)).usd).toBe(1)
   }
   await filled()

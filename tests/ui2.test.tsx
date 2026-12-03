@@ -110,7 +110,7 @@ test('存档里旧版本留下的没带重置时间的读数不再作数：压�
   await start($, w)
   await w.clock.advance(60_000)
   // 两个窗口都是新读数，照常按 5 小时、本周的顺序排；带时间的那个有倒计时
-  expect(await bandText($)).toContain('5 小时 ━━━━━━━━ 3%本周 ━━━━━━━━ 3% ↻ 6d22h')
+  expect(await bandText($)).toContain('5 小时 ━━━━━━━━ 3%本周 ━━━━━━━━ 3% ↻ 6天22小时')
   expect((w.store.get('limits') as any).list).toEqual([{ kind: 'seven_day', percentUsed: 3, resetsAt: reset }])
 })
 

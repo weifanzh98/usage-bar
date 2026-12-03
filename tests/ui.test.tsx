@@ -178,20 +178,17 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   await band.unmount()
   const text = all[0]?.text as string
   expect(text).toContain('5 小时 ━━━━━━━━ <1%')
-  expect(text).toContain('本周 ━━━━━━━━ 82% ↻ 1d2h')
+  expect(text).toContain('本周 ━━━━━━━━ 82% ↻ 1天2小时')
   // 按模型的窗口不放在这一行，在面板的本周期进度里；已经过了重置时间的不再显示旧百分比
   expect(text).not.toContain('Fable')
   expect(await paceText($)).toContain('Fable已重置')
-  expect(text).toContain('本对话 ≈$1.50 · 输出 50k')
-  expect(text).toContain('今日 ≈$3.50')
-  // 本对话的总费用是强调的（加粗、上色；用量太少估不出周额度，按美元：$1.50 绿）；今日合计只是顺带一提（暗色、不加粗、不上色）
+  // 本对话后面是它的输出、输入、缓存读，各自隔开；今日合计不在这一行（面板顶上有）
+  expect(text).toContain('本对话 ≈$1.50输出 50k输入 0缓存读 0')
+  expect(text).not.toContain('今日')
+  // 本对话的总费用是强调的（加粗、上色；用量太少估不出周额度，按美元：$1.50 绿）
   const own = all.find((a: any) => a.type === 'Text' && a.text === '≈$1.50') as any
   expect(own.props.weight).toBe('semibold')
   expect(own.props.color).toBe('success')
-  const today = all.find((a: any) => a.type === 'Text' && a.text === '今日 ≈$3.50') as any
-  expect(today.props.dimColor).toBe(true)
-  expect(today.props.color).toBeUndefined()
-  expect(today.props.weight).toBeUndefined()
   // 5 小时按绝对值（<50 绿）；本周按节奏：82% 而时间已过约 85%，绿
   const colors = all
     .filter((a: any) => a.type === 'Text' && /^(<1|[0-9]+)%$/.test((a.text ?? '').trim()))

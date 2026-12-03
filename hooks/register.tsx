@@ -2043,6 +2043,7 @@ export const register: Register = on => {
     const now = (await read($, nowA)) || (await $.clock.now())
     // 本对话的数字和面板里那一行取自同一轮扫描；还没扫到时先用引擎的实时数字
     const output = self ? self.output : counted.output
+    const input = self ? self.input : counted.input
     // 分叉出来的对话接着父对话的账本记：还没扫到自己那一行时，实时数字里要扣掉父对话已经记到的部分
     const usd = self ? self.usd.all : liveUsd === null ? null : Math.max(0, liveUsd - (sum.base || 0))
 
@@ -2051,6 +2052,7 @@ export const register: Register = on => {
     const isWaiting =
       limits.length === 0 && !self && !((liveUsd ?? 0) > 0) && counted.input + counted.output === 0
 
+    // 各段之间的空白一样宽：限额窗口之间、本对话和它的 token 之间都是 3 格
     return (
       <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
         {isWaiting ? <Text dimColor>限额：等待首次响应…</Text> : null}
@@ -2070,25 +2072,32 @@ export const register: Register = on => {
                 {' '}
                 {fmtPct(l.percentUsed)}%
               </Text>
-              {l.resetsAt ? <Text dimColor> ↻ {fmtLeft(l.resetsAt, now)}</Text> : null}
+              {l.resetsAt ? <Text dimColor> ↻ {fmtLeftZh(Date.parse(l.resetsAt) - now)}</Text> : null}
             </Text>
           ),
         )}
-        {/* 这一行除了限额，要看的就是本对话一共花了多少：加粗、按金额上色。今日合计只是顺带一提，用暗色 */}
-        <Text>
-          <Text dimColor>本对话 </Text>
-          {usd !== null ? (
-            <Text weight="semibold" tabular color={spendColor(usd, usdPerPct(limits, sum.days, now))}>
-              ≈{fmtUsd(usd)}
+        {/* 这一行除了限额，要看的就是本对话一共花了多少：加粗、按金额上色；后面是它的输出、输入、缓存读，各自隔开 */}
+        <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+          <Text>
+            <Text dimColor>本对话 </Text>
+            {usd !== null ? (
+              <Text weight="semibold" tabular color={spendColor(usd, usdPerPct(limits, sum.days, now))}>
+                ≈{fmtUsd(usd)}
+              </Text>
+            ) : null}
+          </Text>
+          <Text dimColor tabular>
+            输出 {fmtTok(output)}
+          </Text>
+          <Text dimColor tabular>
+            输入 {fmtTok(input)}
+          </Text>
+          {self ? (
+            <Text dimColor tabular>
+              缓存读 {fmtTok(self.cacheRead)}
             </Text>
           ) : null}
-          <Text dimColor> · 输出 {fmtTok(output)}</Text>
-        </Text>
-        {sum.usd.today > 0 ? (
-          <Text dimColor tabular>
-            今日 ≈{fmtUsd(sum.usd.today)}
-          </Text>
-        ) : null}
+        </Box>
       </Box>
     )
   })
@@ -2457,8 +2466,8 @@ export const register: Register = on => {
           : null}
 
         {!isFolderList && rest.length > 0 ? (
-          // 金额和上面每一行的金额一样靠最右
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          // 金额和上面每一行的金额一样靠最右；往上收半格，贴近上面的列表
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} marginTop={isTerminal ? 0 : -0.5}>
             <Button key="more" plain dimColor label={`＋ 其余 ${rest.length} 个`} onPress={() => setView(() => ({ limit: ROWS_MAX }))} />
             <Text dimColor tabular>
               ≈{fmtUsd(restUsd)}

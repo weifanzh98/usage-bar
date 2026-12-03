@@ -163,7 +163,7 @@ const drain = async ($: any, w: World) => {
     reads: w.reads.length,
     head: w.reads.slice(0, 2).map(r => r.path.slice(ROOT.length + 1)),
     // 输入框上方那一行里“本对话”后面写着什么
-    band: /本对话[^·]*/.exec(bandText)?.[0].trim(),
+    band: /本对话 ≈\$[\d.,]+/.exec(bandText)?.[0],
     self: (await look($)).usd,
     wf: [v0.name, v0.usd],
     today: v0.today,

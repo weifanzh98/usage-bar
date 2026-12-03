@@ -14,14 +14,13 @@ Everything is computed locally from the transcripts Claude Code already writes. 
 ### Band above the prompt
 
 ```
-5 小时 ━━━━━━━━ 12% ↻ 2h05m    本周 ━━━━━━━━ 27% ↻ 6d1h    本对话 ≈$4.20 · 输出 85k    今日 ≈$31.50
+5 小时 ━━━━━━━━ 12% ↻ 2小时05分    本周 ━━━━━━━━ 27% ↻ 6天1小时    本对话 ≈$4.20  输出 85k  输入 1.2M  缓存读 40M
 ```
 
 | Item | Meaning |
 | --- | --- |
 | `5 小时` / `本周` | 5-hour window and weekly window (all models). Per-model windows are in the pane. The 5-hour window is green below 50 %, yellow from 50 %, red from 80 %; the weekly window is colored by pace, as in the pane. `↻` is the time until reset. |
-| `本对话` | Estimated cost of this conversation and its output tokens. Bold; colored by how much of your weekly limit it amounts to: plain below 1 %, green from 1 %, yellow from 5 %, red from 15 % (about a day's worth). The rate is this cycle's spend divided by this cycle's percentage, so it calibrates itself. Without a weekly limit (API billing): plain below $1, green from $1, yellow from $10, red from $50. |
-| `今日` | Estimated cost of all conversations today (dimmed, for reference). |
+| `本对话` | Estimated cost of this conversation, followed by its output, input and cache-read tokens. Bold; colored by how much of your weekly limit it amounts to: plain below 1 %, green from 1 %, yellow from 5 %, red from 15 % (about a day's worth). The rate is this cycle's spend divided by this cycle's percentage, so it calibrates itself. Without a weekly limit (API billing): plain below $1, green from $1, yellow from $10, red from $50. |
 
 > The UI text is in Chinese. The thresholds, list length and retention period are constants at the top of `hooks/register.tsx`.
 
