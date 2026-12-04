@@ -425,7 +425,6 @@ test('999,500 个 token 起写成 1.0M：那一行和详情里都不会出现“
   const w = world(on, { now: NOW, self: SELF })
   w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 999_700, input: 999_499, cacheRead: 999_960 })))
   await start($, w)
-  expect(await bandText($)).toContain('输出 1.0M')
   const v = await look($)
   expect(['输出', '输入', '缓存读'].map(v.textOf)).toEqual(['输出1.0M', '输入999k', '缓存读1.0M'])
 })

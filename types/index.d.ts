@@ -1,5 +1,7 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 export type Tokens = { input: number; output: number }
+/** 本对话的上下文：最近一次回复的输入侧（未缓存 + 写缓存 + 读缓存）占模型上下文窗口多少，引擎给的 */
+export type Context = { tokens: number; window: number; percent: number }
 /** 一个对话里某个“模型 · effort”组合（或后台请求）占的估算费用 */
 export type Share = { label: string; usd: number }
 export type Range = 'today' | 'week' | 'month' | 'all'
@@ -62,6 +64,7 @@ declare module 'claude-code' {
     'usage-bar': {
       limits: Limit[]
       tokens: Tokens
+      context: Context | null
       costUsd: number | null
       now: number
       // 这三个的 atom 带 shape 标签，契约里要包一层 Shaped

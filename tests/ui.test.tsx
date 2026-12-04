@@ -182,8 +182,10 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   // 按模型的窗口不放在这一行，在面板的本周期进度里；已经过了重置时间的不再显示旧百分比
   expect(text).not.toContain('Fable')
   expect(await paceText($)).toContain('Fable已重置')
-  // 本对话后面是它的输出、输入、缓存读，各自隔开；今日合计不在这一行（面板顶上有）
-  expect(text).toContain('本对话 ≈$1.50输出 50k输入 0缓存读 0')
+  // 本对话只写金额；输出、输入、缓存读在面板的详情卡里，今日合计也不在这一行（面板顶上有）
+  expect(text).toContain('本对话 ≈$1.50')
+  expect(text).not.toContain('输出')
+  expect(text).not.toContain('缓存读')
   expect(text).not.toContain('今日')
   // 本对话的总费用是强调的（加粗、上色；用量太少估不出周额度，按美元：$1.50 绿）
   const own = all.find((a: any) => a.type === 'Text' && a.text === '≈$1.50') as any

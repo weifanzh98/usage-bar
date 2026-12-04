@@ -4,7 +4,7 @@
 
 A [Claude Code](https://claude.com/claude-code) mod that keeps your usage in view while you work. It adds two things:
 
-- **A one-line band above the prompt.** It shows your account's 5-hour and weekly rate-limit windows, each with a meter, a percentage and a reset countdown, plus the estimated cost and token counts of the current conversation.
+- **A one-line band above the prompt.** It shows your account's 5-hour and weekly rate-limit windows, each with a meter, a percentage and a reset countdown, plus the estimated cost of the current conversation and how full its context window is.
 - **A "Conversation usage" pane**, opened with `/usage-all`. It lists what each conversation cost (today, last 7 days, last 30 days or all time), broken down by *model · effort*. It also shows how far through each weekly window you are, including per-model windows such as *Fable*, a projection of where the current pace ends, and a trend chart.
 
 Costs are worked out on your computer from the transcripts Claude Code already writes. The only network request goes to Anthropic's own usage endpoint (see [Privacy and network](#privacy-and-network)).
@@ -16,7 +16,7 @@ Costs are worked out on your computer from the transcripts Claude Code already w
 The band above the prompt:
 
 ```
-5 小时 ━━━━━━━━ 12% ↻ 2小时05分   本周 ━━━━━━━━ 27% ↻ 6天1小时   本对话 ≈$4.20   输出 85k   输入 1.2M   缓存读 40M
+5 小时 ━━━━━━━━ 12% ↻ 2小时05分   本周 ━━━━━━━━ 27% ↻ 6天1小时   本对话 ≈$4.20   上下文 42%
 ```
 
 The pane (rough sketch; the real one draws thin bars and a line chart):
@@ -44,7 +44,9 @@ The pane (rough sketch; the real one draws thin bars and a line chart):
 | --- | --- |
 | `5 小时` / `本周` | 5-hour window / weekly window (all models) |
 | `↻ 6天1小时` | time until that window resets (6 days 1 hour) |
-| `本对话` | this conversation; `输出` output, `输入` input, `缓存读` cache-read tokens |
+| `本对话` | this conversation's estimated cost |
+| `上下文` | how much of the model's context window this conversation fills |
+| `输出` / `输入` / `缓存读` | output / input / cache-read tokens (in the pane) |
 | `今日` / `近 7 天` | today / last 7 days |
 | `本周期进度` | this cycle's pace; `用满` used up, `后重置` until reset |
 | `日 周 月 全部` | range: today, 7 days, 30 days, all |
@@ -104,7 +106,7 @@ The pane (rough sketch; the real one draws thin bars and a line chart):
 
 ## Use
 
-- **Band.** It is always on. The 5-hour window is green below 50 %, yellow from 50 % and red from 80 %. The weekly window is colored by pace, as in the pane.
+- **Band.** It is always on. The 5-hour window is green below 50 %, yellow from 50 % and red from 80 %. The weekly window is colored by pace, as in the pane. `上下文` (context) uses the same colors as the 5-hour window; it is hidden until the first reply and again right after a compaction, until the next reply.
 - **Cost color.** Every amount (the band's `本对话`, the list in the pane) is colored by how much of your weekly limit it amounts to: no color below 1 %, green from 1 %, yellow from 5 %, red from 15 % (about one day's worth). The rate is this cycle's spend divided by this cycle's percentage, so it calibrates itself. Without a weekly limit the tiers are $1, $10 and $50.
 - **Pane.** `/usage-all` opens or closes it in every open conversation; `/usage-all mini` opens a small widget instead.
   - Tiles for today and the last 7 days.
@@ -127,6 +129,7 @@ The pane (rough sketch; the real one draws thin bars and a line chart):
   - other conversations are settled only when they exit; only the current conversation uses the live figure;
   - a span whose process was killed has no ledger entry, so its background share counts as 0;
   - a side chat continues its parent's ledger, and the parent's part is not charged to it.
+- **Context** is the engine's own reading, the same figure as its status line: the last reply's input side (uncached, cache-written and cache-read tokens together) over the model's context window. It drops after a compaction.
 - **Rate-limit percentages** are your account's real figures. The engine reports the all-models windows; per-model weekly windows come from the endpoint the app's usage page uses. A newer reading in any conversation is shared with all of them.
 
 ## Privacy and network

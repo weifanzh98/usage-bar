@@ -628,7 +628,7 @@ test('对话多到超过列表上限时，当前对话仍然留在列表里', as
   const band = await $.ui.mount(BAND)
   const text = (await band.findAll({}))[0]?.text as string
   await band.unmount()
-  expect(text).toContain('本对话 ≈$12.00输出 600k输入 0缓存读 0')
+  expect(text).toContain('本对话 ≈$12.00')
 })
 
 test('旁支提问（Side chat）并进它派生自的对话；所属对话不在了、或者当前就在旁支里，才单列', async ($, on) => {

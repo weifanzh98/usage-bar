@@ -495,22 +495,21 @@ test('一个回合结束（turn.complete）：主对话的回合马上重新扫�
     })
     await w.clock.settle()
   }
-  // 记录里还没有本对话：那一行先用回合报上来的 token 数顶着
+  // 记录里还没有本对话：回合报上来的 token 数先顶着，那一行不再挂着“等待首次响应”
   await turn()
-  expect(await bandText($)).toContain('输出 7k')
+  expect(await bandText($)).not.toContain('等待首次响应')
 
   // 记录文件写出来了。先是子代理的一个回合结束：token 照样累计，但不触发扫描，面板上还没有这个对话
   w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm1', NOW - MIN, OUT1)))
   const lists = w.lists.length
   await turn('agent-1')
   expect(w.lists.length).toBe(lists)
-  expect(await bandText($)).toContain('输出 14k')
   expect((await pane($)).rows).toEqual([])
 
   // 主对话的回合结束：马上扫描，面板和那一行都换成记录里的数
   await turn()
   expect((await paneRow($, SELF)).usd).toBe(1)
-  expect(await bandText($)).toContain('本对话 ≈$1.00输出 50k输入 0缓存读 0')
+  expect(await bandText($)).toContain('本对话 ≈$1.00')
 })
 
 test('长回合进行中本对话的实时费用涨了：60 秒一次的刷新发现后马上重扫，面板和那一行不用等到 2 分钟', async ($, on) => {
@@ -593,4 +592,71 @@ test('限额窗口过了重置时间：一周以内的显示“已重置”，�
   expect(text).toContain('5 小时 ━━━━━━━━ 10%')
   expect(text).not.toContain('本周')
   expect((w.store.get('limits') as any).list.map((l: any) => l.kind)).toEqual(['five_hour'])
+})
+
+// ───────── 上下文 ─────────
+
+test('那一行写本对话的上下文用了窗口的多少：取引擎推来的读数，和 5 小时窗口同一套颜色；压缩后还没回复时先不写', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  await start($, w)
+  // 还没有回复：引擎只给窗口大小，不写上下文
+  expect(await bandText($)).not.toContain('上下文')
+
+  const push = async (context: { tokens?: number; window: number; percent?: number }) => {
+    await $.session.measure({ context, rateLimits: [], cost: { usd: 1 }, changed: ['context', 'cost'] })
+    await w.clock.settle()
+  }
+  const tint = async () => {
+    const band = await $.ui.mount(BAND)
+    const all = await band.findAll({})
+    await band.unmount()
+    const pct = all.find((a: any) => a.type === 'Text' && /^\d+%$/.test(a.text) && all.some((b: any) => b.text === '上下文 '))
+    return [all[0]?.text as string, (pct as any)?.props.color, (pct as any)?.props.weight]
+  }
+
+  await push({ tokens: 84_000, window: 200_000, percent: 42 })
+  let [text, color, weight] = await tint()
+  expect(text).toContain('本对话 ≈$1.00上下文 42%')
+  expect(color).toBe('success')
+  expect(weight).toBe('semibold')
+  // 输出、输入、缓存读不在这一行
+  expect(text).not.toContain('输出')
+
+  // 1M 窗口：同样按比例写
+  await push({ tokens: 650_000, window: 1_000_000, percent: 65 })
+  ;[text, color] = await tint()
+  expect(text).toContain('上下文 65%')
+  expect(color).toBe('warning')
+
+  // 引擎没给 percent 时自己算
+  await push({ tokens: 170_000, window: 200_000 })
+  ;[text, color] = await tint()
+  expect(text).toContain('上下文 85%')
+  expect(color).toBe('error')
+
+  // 压缩完、下一次回复之前：引擎不给 tokens，先不写，不留旧数
+  await push({ window: 200_000 })
+  expect(await bandText($)).not.toContain('上下文')
+
+  // 压缩后的第一次回复：变小
+  await push({ tokens: 20_000, window: 200_000, percent: 10 })
+  expect(await bandText($)).toContain('上下文 10%')
+})
+
+test('上下文读数也跟着 60 秒一次的刷新走（没有推送时）；换了对话（/clear）就清掉旧对话的读数', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  w.state.context = { tokens: 300_000, window: 1_000_000, percent: 30 }
+  await start($, w)
+  expect(await bandText($)).toContain('上下文 30%')
+
+  w.state.context = { tokens: 310_000, window: 1_000_000, percent: 31 }
+  await w.clock.advance(60_000)
+  expect(await bandText($)).toContain('上下文 31%')
+
+  // /clear：记录文件换了，新对话还没有回复
+  w.state.context = { window: 1_000_000 }
+  w.state.selfPath = `${ROOT}/proj-a/aaaaaaaa-0000-0000-0000-000000000009.jsonl`
+  await w.clock.advance(5_000)
+  expect(await bandText($)).not.toContain('上下文')
 })

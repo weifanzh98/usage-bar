@@ -104,6 +104,8 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     selfPath: `${ROOT}/${opts.selfDir ?? 'proj-a'}/${opts.self}.jsonl`,
     isUsageBroken: false,
     startedAt: 0,
+    /** 引擎报的上下文：没有 tokens 表示还没有回复（新对话或刚压缩完） */
+    context: { window: 1_000_000 } as { tokens?: number; window: number; percent?: number },
     /** 账号用量接口的应答；null 表示没有登录凭证 */
     plan: null as Record<string, unknown> | null,
   }
@@ -164,7 +166,7 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     return {
       value: {
         startedAt: state.startedAt,
-        context: { window: 1_000_000 },
+        context: state.context,
         rateLimits: state.rateLimits,
         ...(state.cost === undefined ? {} : { cost: { usd: state.cost } }),
       },

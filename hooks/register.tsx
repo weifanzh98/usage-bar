@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Amounts, HistCycle, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
+import type { Amounts, Context, HistCycle, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
 
 // ───────── 可调参数 ─────────
 const LIMIT_WARN = 50 // 限额用量 ≥50% 变黄
@@ -59,6 +59,7 @@ const zero = (): Amounts => ({ today: 0, week: 0, month: 0, all: 0 })
 const limitsA = atom({ plugin: 'usage-bar', key: 'limits' } as const, [] as Limit[])
 const tokensA = atom({ plugin: 'usage-bar', key: 'tokens' } as const, { input: 0, output: 0 } as Tokens)
 const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as number | null)
+const contextA = atom({ plugin: 'usage-bar', key: 'context' } as const, null as Context | null)
 const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 // 字段变了就换 shape 标签，旧版本存下的值会被丢弃
 const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-5' })
@@ -172,6 +173,17 @@ const dayBefore = (now: number, days: number) => {
 
 // 按模型（或按用途）的窗口叫什么：认得的给个名字，认不出的把首字母大写直接用
 const WINDOW_NAMES: Record<string, string> = { opus: 'Opus', sonnet: 'Sonnet', oauth_apps: '第三方应用' }
+// 本对话的上下文读数，取引擎的（和状态栏同一个数）：最近一次回复的输入侧占模型窗口多少。
+// 新对话、刚压缩完、还没有回复时引擎不给 tokens，这时清空，那一行就先不显示
+const noteContext = async ($: EngineInterface, c: { tokens?: number; window: number; percent?: number } | undefined) => {
+  const next: Context | null =
+    c && isNum(c.tokens) && isNum(c.window) && c.window > 0
+      ? { tokens: c.tokens, window: c.window, percent: isNum(c.percent) ? c.percent : Math.round((c.tokens / c.window) * 100) }
+      : null
+  const cur = await read($, contextA)
+  if (JSON.stringify(cur) !== JSON.stringify(next)) await update($, contextA, () => next)
+}
+
 const windowName = (suffix: string) =>
   (Object.hasOwn(WINDOW_NAMES, suffix) ? WINDOW_NAMES[suffix] : undefined) ??
   suffix.charAt(0).toUpperCase() + suffix.slice(1).replace(/_/g, ' ')
@@ -1935,6 +1947,7 @@ export const register: Register = on => {
         const usd = u.cost?.usd ?? null
         if ((await read($, costA)) !== usd) await update($, costA, () => usd)
         await noteLimits($, u.rateLimits)
+        await noteContext($, u.context)
         await fetchPlan($)
         // 本对话的费用动了（长回合进行中）：让面板和这一行跟上
         if (usd !== null && scannedLive >= 0 && Math.abs(usd - scannedLive) >= 0.01) void scan($)
@@ -1953,7 +1966,10 @@ export const register: Register = on => {
           appliedPrefs = ''
           ownLimitsSeen = ''
           shownLimits = ''
-          if (isSwitched) await update($, tokensA, () => ({ input: 0, output: 0 }))
+          if (isSwitched) {
+            await update($, tokensA, () => ({ input: 0, output: 0 }))
+            await update($, contextA, () => null)
+          }
           await tick()
           await refresh()
           void scan($)
@@ -2018,6 +2034,7 @@ export const register: Register = on => {
       const usd = e.cost?.usd
       if (typeof usd === 'number') await update($, costA, () => usd)
       await noteLimits($, e.rateLimits)
+      await noteContext($, e.context)
       const t = await $.clock.now()
       await update($, nowA, () => t)
     } catch {
@@ -2052,12 +2069,10 @@ export const register: Register = on => {
     const limits = (await read($, limitsA)).filter(l => !isScoped(l.kind))
     const counted = await read($, tokensA)
     const liveUsd = await read($, costA)
+    const context = await read($, contextA)
     const self = (await read($, rowsA)).find(r => r.isSelf)
     const sum = await read($, summaryA)
     const now = (await read($, nowA)) || (await $.clock.now())
-    // 本对话的数字和面板里那一行取自同一轮扫描；还没扫到时先用引擎的实时数字
-    const output = self ? self.output : counted.output
-    const input = self ? self.input : counted.input
     // 分叉出来的对话接着父对话的账本记：还没扫到自己那一行时，实时数字里要扣掉父对话已经记到的部分
     const usd = self ? self.usd.all : liveUsd === null ? null : Math.max(0, liveUsd - (sum.base || 0))
 
@@ -2066,7 +2081,7 @@ export const register: Register = on => {
     const isWaiting =
       limits.length === 0 && !self && !((liveUsd ?? 0) > 0) && counted.input + counted.output === 0
 
-    // 各段之间的空白一样宽：限额窗口之间、本对话和它的 token 之间都是 3 格
+    // 各段之间的空白一样宽：限额窗口、本对话的金额、上下文之间都是 3 格
     return (
       <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
         {isWaiting ? <Text dimColor>限额：等待首次响应…</Text> : null}
@@ -2090,28 +2105,24 @@ export const register: Register = on => {
             </Text>
           ),
         )}
-        {/* 这一行除了限额，要看的就是本对话一共花了多少：加粗、按金额上色；后面是它的输出、输入、缓存读，各自隔开 */}
-        <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
-          <Text>
-            <Text dimColor>本对话 </Text>
-            {usd !== null ? (
-              <Text weight="semibold" tabular color={spendColor(usd, usdPerPct(limits, sum.days, now))}>
-                ≈{fmtUsd(usd)}
-              </Text>
-            ) : null}
-          </Text>
-          <Text dimColor tabular>
-            输出 {fmtTok(output)}
-          </Text>
-          <Text dimColor tabular>
-            输入 {fmtTok(input)}
-          </Text>
-          {self ? (
-            <Text dimColor tabular>
-              缓存读 {fmtTok(self.cacheRead)}
+        {/* 限额之后是本对话：一共花了多少（加粗、按金额上色），上下文用了窗口的多少（和 5 小时窗口同一套颜色）。
+            输出、输入、缓存读在面板的详情卡里 */}
+        <Text>
+          <Text dimColor>本对话 </Text>
+          {usd !== null ? (
+            <Text weight="semibold" tabular color={spendColor(usd, usdPerPct(limits, sum.days, now))}>
+              ≈{fmtUsd(usd)}
             </Text>
           ) : null}
-        </Box>
+        </Text>
+        {context ? (
+          <Text>
+            <Text dimColor>上下文 </Text>
+            <Text weight="semibold" tabular color={limitColor(context.percent)}>
+              {context.percent}%
+            </Text>
+          </Text>
+        ) : null}
       </Box>
     )
   })
