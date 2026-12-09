@@ -644,6 +644,41 @@ test('那一行写本对话的上下文用了窗口的多少：取引擎推来�
   expect(await bandText($)).toContain('上下文 10%')
 })
 
+test('设了 autoCompactWindow：分母是压缩窗口（和 app 的 Context 面板一致），不是模型的 1M 窗口', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  // 总管理那次：442.7K / 500K，app 写 89%，这里原来按 1M 写成 44%
+  w.state.compactWindow = 500_000
+  w.state.context = { tokens: 442_700, window: 1_000_000, percent: 44 }
+  await start($, w)
+  expect(await bandText($)).toContain('上下文 89%')
+  const asked = w.state.breakdownCalls
+  expect(asked).toBeGreaterThan(0)
+
+  // 引擎推送的读数也按 500K 算；压缩窗口记着，不每次都重新估
+  await $.session.measure({
+    context: { tokens: 250_000, window: 1_000_000, percent: 25 },
+    rateLimits: [],
+    cost: { usd: 1 },
+    changed: ['context', 'cost'],
+  })
+  await w.clock.settle()
+  expect(await bandText($)).toContain('上下文 50%')
+  await w.clock.advance(60_000)
+  expect(w.state.breakdownCalls).toBe(asked)
+
+  // 设置改回去（不设）：过一阵重新问到的就是模型窗口
+  w.state.compactWindow = undefined
+  w.state.context = { tokens: 250_000, window: 1_000_000, percent: 25 }
+  await w.clock.advance(6 * 60_000)
+  expect(await bandText($)).toContain('上下文 25%')
+
+  // 引擎给不出拆分（比如没有绑定会话）：照旧按模型窗口
+  w.state.compactWindow = 0
+  await w.clock.advance(6 * 60_000)
+  expect(await bandText($)).toContain('上下文 25%')
+})
+
 test('上下文读数也跟着 60 秒一次的刷新走（没有推送时）；换了对话（/clear）就清掉旧对话的读数', async ($, on) => {
   const w = world(on, { now: NOW, self: SELF })
   w.state.context = { tokens: 300_000, window: 1_000_000, percent: 30 }

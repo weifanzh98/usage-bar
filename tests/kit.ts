@@ -106,6 +106,10 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     startedAt: 0,
     /** 引擎报的上下文：没有 tokens 表示还没有回复（新对话或刚压缩完） */
     context: { window: 1_000_000 } as { tokens?: number; window: number; percent?: number },
+    /** /context 那套的压缩窗口（rawMaxTokens）；不设就等于模型窗口（没设 autoCompactWindow） */
+    compactWindow: undefined as number | undefined,
+    /** 带 breakdown 问过几次（这一问要估整段对话，不能每次都问） */
+    breakdownCalls: 0,
     /** 账号用量接口的应答；null 表示没有登录凭证 */
     plan: null as Record<string, unknown> | null,
   }
@@ -161,12 +165,14 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     return { value: undefined }
   })
   on('session.info', () => ({ value: { transcriptPath: state.selfPath } as never }))
-  on('session.usage', () => {
+  on('session.usage', (_, e: any) => {
     if (state.isUsageBroken) throw new Error('usage unavailable')
+    if (e?.breakdown) state.breakdownCalls++
+    const raw = state.compactWindow ?? state.context.window
     return {
       value: {
         startedAt: state.startedAt,
-        context: state.context,
+        context: e?.breakdown ? { ...state.context, breakdown: { rawMaxTokens: raw, maxTokens: raw } } : state.context,
         rateLimits: state.rateLimits,
         ...(state.cost === undefined ? {} : { cost: { usd: state.cost } }),
       },

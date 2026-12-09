@@ -180,12 +180,20 @@ const dayBefore = (now: number, days: number) => {
 
 // 按模型（或按用途）的窗口叫什么：认得的给个名字，认不出的把首字母大写直接用
 const WINDOW_NAMES: Record<string, string> = { opus: 'Opus', sonnet: 'Sonnet', oauth_apps: '第三方应用' }
-// 本对话的上下文读数，取引擎的（和状态栏同一个数）：最近一次回复的输入侧占模型窗口多少。
+// 本对话的上下文读数：最近一次回复的输入侧（引擎的 tokens，和状态栏同一个数）占压缩窗口多少。
+// 分母和 app 的 Context 面板一致：设了 autoCompactWindow（或环境变量）就是那个更小的窗口，到那里就压缩；
+// 没设就是模型窗口。压缩窗口取引擎 /context 那套算出来的 rawMaxTokens，不自己读设置去猜。
 // 新对话、刚压缩完、还没有回复时引擎不给 tokens，这时清空，那一行就先不显示
 const noteContext = async ($: EngineInterface, c: { tokens?: number; window: number; percent?: number } | undefined) => {
+  const cw = c && isNum(c.window) && c.window > 0 ? await compactWindowOf($, c.window) : null
+  const win = c && cw !== null ? Math.min(c.window, cw) : (c?.window ?? 0)
   const next: Context | null =
-    c && isNum(c.tokens) && isNum(c.window) && c.window > 0
-      ? { tokens: c.tokens, window: c.window, percent: isNum(c.percent) ? c.percent : Math.round((c.tokens / c.window) * 100) }
+    c && isNum(c.tokens) && win > 0
+      ? {
+          tokens: c.tokens,
+          window: win,
+          percent: win === c.window && isNum(c.percent) ? c.percent : Math.round((c.tokens / win) * 100),
+        }
       : null
   const cur = await read($, contextA)
   if (JSON.stringify(cur) !== JSON.stringify(next)) await update($, contextA, () => next)
@@ -638,6 +646,23 @@ let hasOpenWarned = false
 let scannedDay = ''
 let scannedLive = -1
 let scannedTranscript: string | null = null
+// 压缩窗口（引擎的 rawMaxTokens）：要估一遍整段对话，不便宜，所以记下来，
+// 模型窗口变了（换模型）、换了对话、或者过了 5 分钟（设置可能改了）才重新问
+let compactWin: { window: number; value: number | null; at: number } | null = null
+const COMPACT_TTL = 5 * 60_000
+const compactWindowOf = async ($: EngineInterface, window: number): Promise<number | null> => {
+  const t = await $.clock.now()
+  if (compactWin && compactWin.window === window && t - compactWin.at < COMPACT_TTL) return compactWin.value
+  let value: number | null = null
+  try {
+    const raw = (await $.session.usage({ breakdown: 'summary', columns: 40 })).context?.breakdown?.rawMaxTokens
+    value = isNum(raw) && raw > 0 ? raw : null
+  } catch {
+    // 拿不到就按模型窗口算
+  }
+  compactWin = { window, value, at: t }
+  return value
+}
 // 项目目录会越攒越多：平时只列最近活跃的那些，隔一阵（或用户要求时）才全部列一遍
 const SWEEP_MS = 10 * 60 * 1000
 let sweptAt = 0
@@ -2047,6 +2072,7 @@ export const register: Register = on => {
           if (isSwitched) {
             await update($, tokensA, () => ({ input: 0, output: 0 }))
             await update($, contextA, () => null)
+            compactWin = null
           }
           await tick()
           await refresh()
