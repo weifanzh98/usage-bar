@@ -1,7 +1,7 @@
 // 用量走势：每个每周窗口的实测百分比，变了才记一个点；面板最下方画成折线图，可以看一轮或一个月、往前翻。
 import { expect, test } from 'claude-code/testing'
 
-import { PANE, asst, line, start, world } from './kit'
+import { PANE, asst, line, start, title, world } from './kit'
 
 const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 const SELF = 'aaaaaaaa-0000-0000-0000-000000000001'
@@ -182,4 +182,38 @@ test('有走势图时列表默认只列 6 个，当前对话排在后面也会�
   await press($, 'range-week')
   expect((await rowsOf()).rows).toBe(6)
   expect(w.logs).toEqual([])
+})
+
+test('有走势图时只折顶层会话：主管列出来了，下属金额再小也跟着列，不折进「其余」（用户 12-10）', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 900_000 })))
+  const reset = NOW + 84 * HOUR
+  const boss = 'f0f0f0f0-0000-0000-0000-000000000001'
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '总管理')) + line(asst(boss, 'b', NOW - 2 * HOUR, { output: 800_000 })))
+  w.meta('boss', [boss])
+  const kids: string[] = []
+  for (let i = 0; i < 3; i++) {
+    const id = `f1f1f1f1-0000-0000-0000-${String(i).padStart(12, '0')}`
+    kids.push(id)
+    w.put('proj-m', `${id}.jsonl`, line(title(id, `下属${i}`)) + line(asst(id, `k${i}`, NOW - 2 * HOUR, { output: 1_000 * (i + 1) })))
+    w.meta(`kid${i}`, [id], 'boss')
+  }
+  for (let i = 0; i < 10; i++) {
+    const id = `eeeeeeee-0000-0000-0000-${String(i).padStart(12, '0')}`
+    w.put('proj-b', `${id}.jsonl`, line(asst(id, `x${i}`, NOW - 2 * HOUR, { output: 100_000 + 10_000 * i })))
+  }
+  w.store.set('history', [{ kind: 'seven_day', r: reset, seen: NOW - HOUR, p: [1440, 15] }])
+  w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 20, resetsAt: at(reset) }]
+  await start($, w)
+  await w.clock.advance(6_000)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const keys = all.filter((a: any) => a.type === 'Button' && String(a.key).startsWith('toggle-')).map((a: any) => String(a.key).slice(7))
+  // 6 个顶层：本对话、总管理（连同 3 个下属，最便宜的 $0.02 也在）、再 4 个
+  expect(keys.length).toBe(9)
+  for (const k of kids) expect(keys).toContain(k)
+  expect(keys.indexOf(kids[0]!)).toBeGreaterThan(keys.indexOf(boss))
+  const more = all.find((a: any) => a.type === 'Button' && a.key === 'more') as any
+  expect(String(more?.props.label ?? more?.text)).toContain('其余 6 个')
 })

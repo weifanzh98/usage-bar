@@ -254,12 +254,13 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
       }
     },
     /** 桌面版侧栏的一个会话：sid、它的记录文件、嵌在哪个会话下面（顺带设好 localAppData） */
-    meta: (sid: string, clis: string[], up = '', mtime = opts.now - 1000) => {
+    meta: (sid: string, clis: string[], up = '', extra: Record<string, unknown> = {}, mtime = opts.now - 1000) => {
       state.localAppData = META_HOME
       const p = `${META_HOME}/Claude-Data/claude_x/claude-code-sessions/acc/org/local_${sid}.json`
       const [cli, ...prior] = clis
       const body: Record<string, unknown> = { sessionId: `local_${sid}`, cliSessionId: cli, priorCliSessionIds: prior }
       if (up) body.spawnedFrom = { sessionId: `local_${up}`, sideSession: true }
+      Object.assign(body, extra)
       files.set(p, enc.encode(JSON.stringify(body)))
       mtimes.set(p, mtime)
     },

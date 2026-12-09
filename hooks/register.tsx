@@ -199,9 +199,9 @@ const noteContext = async ($: EngineInterface, c: { tokens?: number; window: num
   if (JSON.stringify(cur) !== JSON.stringify(next)) await update($, contextA, () => next)
 }
 
-// 按侧栏嵌套排好的列表：每个会话后面紧跟它的子会话（再往下的照样跟着），同级保持传进来的顺序。
-// 主管不在列表里的子会话顶格；万一嵌套成了环，也都列出来，一个不丢
-const treeOrder = (list: Row[]) => {
+// 按侧栏嵌套分好的组：每组是一个顶层会话，后面紧跟它的子会话（再往下的照样跟着），同级保持传进来的顺序。
+// 主管不在列表里的子会话自成一组、顶格；万一嵌套成了环，也都列出来，一个不丢
+const treeGroups = (list: Row[]) => {
   const bySid = new Map(list.filter(r => r.sid).map(r => [r.sid, r] as const))
   const kids = new Map<Row, Row[]>()
   const roots: Row[] = []
@@ -210,17 +210,21 @@ const treeOrder = (list: Row[]) => {
     if (up && up !== r) kids.set(up, [...(kids.get(up) ?? []), r])
     else roots.push(r)
   }
-  const out: Row[] = []
+  const groups: Row[][] = []
   const seen = new Set<Row>()
-  const walk = (r: Row) => {
+  const walk = (r: Row, out: Row[]) => {
     if (seen.has(r)) return
     seen.add(r)
     out.push(r)
-    for (const k of kids.get(r) ?? []) walk(k)
+    for (const k of kids.get(r) ?? []) walk(k, out)
   }
-  for (const r of roots) walk(r)
-  for (const r of list) walk(r)
-  return out
+  for (const r of [...roots, ...list]) {
+    if (seen.has(r)) continue
+    const g: Row[] = []
+    walk(r, g)
+    groups.push(g)
+  }
+  return groups
 }
 
 // 列表里同名的几个对话（不是同一串分叉，确实是不同的会话，比如每次单独启动的巡检）：名字后面加最短的区分。
@@ -676,7 +680,8 @@ let compactWin: { window: number; value: number | null; at: number } | null = nu
 // 桌面版侧栏的嵌套（谁是谁派出来的子会话）：只在桌面版自己的会话元数据里有，记录文件里没有。
 // 每个侧栏会话一个 local_*.json，在 %LOCALAPPDATA%/Claude-Data/claude_*/claude-code-sessions/<账号>/<组织>/ 下
 // （Windows 桌面版的数据目录；插件读不到引擎程序路径那个变量，只能按这个找）；只读。
-// 读到的是：会话 id、嵌在谁下面（spawnedFrom）、用过的记录文件（cliSessionId 和以前的几个）。
+// 读到的是：会话 id、嵌在谁下面（spawnedFrom；用户在侧栏把它移到顶层的，lineageDetached 为真，就算顶层）、
+// 用过的记录文件（cliSessionId 和以前的几个）。和桌面版 list_sessions 的 nestedUnder 对过，一致。
 // 文件没变（大小和修改时间一样）就不重新解析；格式是桌面版内部的，读不到就当没有层级，照旧平铺
 type MetaFile = { size: number; mtimeMs: number; sid: string; up: string; clis: string[] }
 const metaFiles = new Map<string, MetaFile>()
@@ -717,7 +722,7 @@ const sessionTree = async ($: EngineInterface) => {
                 size: f.size,
                 mtimeMs: f.mtimeMs,
                 sid: typeof j.sessionId === 'string' ? j.sessionId : '',
-                up: typeof j.spawnedFrom?.sessionId === 'string' ? j.spawnedFrom.sessionId : '',
+                up: j.lineageDetached !== true && typeof j.spawnedFrom?.sessionId === 'string' ? j.spawnedFrom.sessionId : '',
                 clis: [j.cliSessionId, j.lastAssistantCliSessionId, ...prior].filter(
                   (c): c is string => typeof c === 'string' && c !== '',
                 ),
@@ -2488,20 +2493,24 @@ export const register: Register = on => {
     const folder = view.isGrouped ? view.folder : null
     const isFolderList = view.isGrouped && folder === null
     // 按侧栏的嵌套排：子会话紧跟在它的主管下面，同级之间照常按金额或时间排
-    const list = treeOrder((folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort))
+    const groups = treeGroups((folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort))
+    const list = groups.flat()
     const listSuffix = dupSuffixes(list)
     const unlistedRows = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
-    // 自动折叠：有走势图时默认只列 LIST_FOLDED 个，保证最下面的走势图露在面板里
-    const fitCount = trend ? LIST_FOLDED : list.length
+    // 自动折叠：有走势图时默认只列 LIST_FOLDED 个顶层会话，保证最下面的走势图露在面板里。
+    // 只折顶层：主管列出来了，它的下属一律跟着列，金额再小也不折进「其余」（用户 12-10）
+    const fitCount = trend ? LIST_FOLDED : groups.length
     const cap = view.limit > 0 ? view.limit : fitCount
-    let shown = list.slice(0, cap)
-    let rest = list.slice(cap)
-    // 当前对话排在折叠区里时，把它换上来（占最后一个位置），它的详情卡照样默认展开
-    const selfAt = rest.findIndex(r => r.isSelf)
-    if (selfAt >= 0 && cap > 0) {
-      const me = rest[selfAt]!
-      rest = [...shown.slice(cap - 1), ...rest.filter((_, i) => i !== selfAt)]
-      shown = [...shown.slice(0, cap - 1), me]
+    let shown = groups.slice(0, cap).flat()
+    let rest = groups.slice(cap).flat()
+    // 当前对话排在折叠区里时，把它换上来（占最后一个顶层的位置），它的详情卡照样默认展开。
+    // 它自己是主管就连下属一起换上来；它是下属（主管被折叠了）就单独顶格
+    const selfGroupAt = groups.findIndex((g, i) => i >= cap && g.some(r => r.isSelf))
+    if (selfGroupAt >= 0 && cap > 0) {
+      const g = groups[selfGroupAt]!
+      const up = g[0]!.isSelf ? g : g.filter(r => r.isSelf)
+      rest = [...groups.slice(cap - 1, cap).flat(), ...rest.filter(r => !up.includes(r))]
+      shown = [...groups.slice(0, cap - 1).flat(), ...up]
     }
     const restUsd = rest.reduce((n, r) => n + r.usd[range], 0)
     // 缩进几层：主管也列在上面时才缩进；主管不在这个范围里（或者被折叠了）就顶格单列
@@ -2735,7 +2744,7 @@ export const register: Register = on => {
           </Box>
         ) : null}
         {/* 全部列出以后可以再收起来，回到默认的 LIST_FOLDED 个 */}
-        {!isFolderList && rest.length === 0 && view.limit > 0 && list.length > fitCount ? (
+        {!isFolderList && rest.length === 0 && view.limit > 0 && groups.length > fitCount ? (
           <Button key="less" plain dimColor label="－ 收起" onPress={() => setView(() => ({ limit: PAGE }))} />
         ) : null}
 

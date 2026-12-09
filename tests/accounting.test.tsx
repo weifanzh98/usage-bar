@@ -898,3 +898,25 @@ test('主管不在这个时间范围里（今天没用量）：子会话照样�
   expect(pad(kid)).toBe(0)
   expect(pad(grand)).toBe(1.5)
 })
+
+test('用户在侧栏把子会话移到了顶层（lineageDetached）：面板里也顶格，不再挂在原来的主管下面；它自己的下属照样挂着', async ($, on) => {
+  const boss = 'e0e0e0e0-0000-0000-0000-000000000001'
+  const moved = 'e1e1e1e1-0000-0000-0000-000000000002'
+  const under = 'e2e2e2e2-0000-0000-0000-000000000003'
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '总管理')) + line(asst(boss, 'x1', NOW - HOUR, { output: 150_000 })))
+  w.put('proj-m', `${moved}.jsonl`, line(title(moved, '分流中心')) + line(asst(moved, 'm1', NOW - HOUR, OUT1)))
+  w.put('proj-m', `${under}.jsonl`, line(title(under, 'Cursor')) + line(asst(under, 'u1', NOW - HOUR, OUT1)))
+  w.meta('s-boss', [boss])
+  w.meta('s-moved', [moved], 's-boss', { lineageDetached: true, lineageDetachedBy: 'user' })
+  w.meta('s-under', [under], 's-moved')
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const pad = (id: string) => (all.find((x: any) => x.key === `row-${id}`) as any)?.props.paddingLeft ?? 0
+  expect(pad(boss)).toBe(0)
+  expect(pad(moved)).toBe(0)
+  expect(pad(under)).toBe(1.5)
+})
