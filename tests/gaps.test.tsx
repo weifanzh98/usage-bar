@@ -51,7 +51,7 @@ const dayOf = (ts: number) => {
  * v 要和 register.tsx 里的 DIGEST_V 一致：版本对不上、文件又还在的摘要会被当成旧算法留下的丢掉
  */
 const digest = (id: string, at: number, size: number, more: Record<string, unknown> = {}) => ({
-  v: 6,
+  v: 7,
   id,
   dir: `${ROOT}/proj-a`,
   gone: 0,

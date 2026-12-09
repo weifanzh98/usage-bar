@@ -25,6 +25,10 @@ export type Row = {
   parts: Share[]
   /** 并进这一行的旁支提问有几个 */
   sides: number
+  /** 并进这一行的同名分叉有几个（从同一个对话分叉出来、标题没改的新会话） */
+  forks: number
+  /** 对话第一条回复的时间；同名的几个对话靠它区分 */
+  startAt: number
 }
 export type Summary = {
   usd: Amounts

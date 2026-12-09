@@ -341,7 +341,7 @@ test('别的对话已经读过的摘要直接拿来用；存储里的旧格式�
   const fine = { size: 1, offset: 1, mtimeMs: NOW, recent: [], sumUsd: 5, lastTs: NOW }
   w.store.set('digests', {
     [OTHER]: {
-      v: 6,
+      v: 7,
       id: OTHER,
       dir: `${ROOT}/proj-a`,
       gone: 0,
@@ -362,13 +362,13 @@ test('别的对话已经读过的摘要直接拿来用；存储里的旧格式�
     },
     'C:/old/path.jsonl': { v: 3, id: 'x', days: {}, offset: 5 },
     junk: null,
-    worse: { v: 6, id: 'worse', main: 'nope' },
-    mismatch: { v: 6, id: 'someone-else', main: fine, subs: {}, days: {}, snaps: [], marks: [], subMarks: [] },
-    nan: { v: 6, id: 'nan', main: { ...fine, sumUsd: null }, subs: {}, days: {}, snaps: [], marks: [], subMarks: [] },
+    worse: { v: 7, id: 'worse', main: 'nope' },
+    mismatch: { v: 7, id: 'someone-else', main: fine, subs: {}, days: {}, snaps: [], marks: [], subMarks: [] },
+    nan: { v: 7, id: 'nan', main: { ...fine, sumUsd: null }, subs: {}, days: {}, snaps: [], marks: [], subMarks: [] },
     // 这一版的摘要必须带着子代理的时间记号；总账只能是 5 项或 6 项数字
-    nomarks: { v: 6, id: 'nomarks', main: fine, subs: {}, days: {}, snaps: [], marks: [] },
-    badmarks: { v: 6, id: 'badmarks', main: fine, subs: {}, days: {}, snaps: [], marks: [], subMarks: [[1, 'x']] },
-    badsnap: { v: 6, id: 'badsnap', main: fine, subs: {}, days: {}, snaps: [[1, 2, 3]], marks: [], subMarks: [] },
+    nomarks: { v: 7, id: 'nomarks', main: fine, subs: {}, days: {}, snaps: [], marks: [] },
+    badmarks: { v: 7, id: 'badmarks', main: fine, subs: {}, days: {}, snaps: [], marks: [], subMarks: [[1, 'x']] },
+    badsnap: { v: 7, id: 'badsnap', main: fine, subs: {}, days: {}, snaps: [[1, 2, 3]], marks: [], subMarks: [] },
   })
   await start($, w)
   const row = await paneRow($, OTHER)
@@ -466,7 +466,7 @@ test('算法升级时：已删除对话的旧摘要留着，文件还在的旧�
   expect(kept.text).toContain('已删除')
   // 文件还在的那个按新算法重读：$1，不是旧摘要里的 $9
   expect((await paneRow($, OTHER)).usd).toBe(1)
-  expect(w.digests()[OTHER].v).toBe(6)
+  expect(w.digests()[OTHER].v).toBe(7)
   expect(kept.today).toBe(9)
 })
 
@@ -737,4 +737,82 @@ test('Haiku 5.5 按每条请求的提示长度分档：不超过 10 万 token �
   expect(near(usd('Opus 4.8 · medium'), 0.5 + 0.25)).toBe(true)
   expect(near(usd('Fable 5.1 · medium'), 1 + 0.5)).toBe(true)
   expect(w.logs).toEqual([])
+})
+
+test('同一个对话分叉出来、标题没改的新会话并成一行（顺着整串找最早那个）；当前就在分叉里时并到当前这一行', async ($, on) => {
+  const root = 'e1e1e1e1-0000-0000-0000-000000000001'
+  const f1 = 'e2e2e2e2-0000-0000-0000-000000000002'
+  const f2 = 'e3e3e3e3-0000-0000-0000-000000000003'
+  const renamed = 'e4e4e4e4-0000-0000-0000-000000000004'
+  const put = (w: any) => {
+    w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, OUT1)))
+    w.put('proj-m', `${root}.jsonl`, line(title(root, '总管理')) + line(asst(root, 'r1', NOW - 5 * HOUR, OUT1)))
+    // 第一个分叉：抄了父对话的历史，自己 $0.5
+    w.put('proj-m', `${f1}.jsonl`,
+      line(title(root, '总管理')) + line(asst(root, 'r1', NOW - 5 * HOUR, OUT1)) +
+      line(derived(f1, root)) + line(title(f1, '总管理')) + line(asst(f1, 'a1', NOW - 3 * HOUR, { output: 25_000 })))
+    // 分叉的分叉：记录里写的来源是最早那个，$0.5
+    w.put('proj-m', `${f2}.jsonl`,
+      line(derived(f2, root)) + line(title(f2, '总管理')) + line(asst(f2, 'b1', NOW - 2 * HOUR, { output: 25_000 })))
+    // 改了名的分叉：照常单列
+    w.put('proj-m', `${renamed}.jsonl`,
+      line(derived(renamed, root)) + line(title(renamed, '另一件事')) + line(asst(renamed, 'c1', NOW - 2 * HOUR, OUT1)))
+  }
+  const rowsOf = async () => {
+    const ui = await $.ui.mount(PANE)
+    const all = await ui.findAll({})
+    await ui.unmount()
+    return all
+  }
+
+  let w = world(on, { now: NOW, self: SELF })
+  put(w)
+  await start($, w)
+  let all = await rowsOf()
+  let names = all.filter((a: any) => String(a.key).startsWith('toggle-')).map((a: any) => a.text as string)
+  expect(names.filter(n => n.includes('总管理'))).toEqual(['▸ 总管理'])
+  expect(names.some(n => n.includes('另一件事'))).toBe(true)
+  // 并到最早那一行：$1 + $0.5 + $0.5
+  const row = all.find((a: any) => a.key === `row-${root}`)?.text as string
+  expect(amount(row)).toBe(2)
+  // 合计不因为合并而变：本对话 1 + 总管理一串 2 + 改名的 1
+  expect(amount(all.find((a: any) => a.key === 'today')?.text)).toBe(4)
+})
+
+test('当前就在同名分叉里：整串并到当前这一行（展开、标强调色），详情里写含几个分叉', async ($, on) => {
+  const root = 'e1e1e1e1-0000-0000-0000-000000000001'
+  const w = world(on, { now: NOW, self: SELF, selfDir: 'proj-m' })
+  w.put('proj-m', `${root}.jsonl`, line(title(root, '总管理')) + line(asst(root, 'r1', NOW - 5 * HOUR, OUT1)))
+  w.put('proj-m', `${SELF}.jsonl`, line(derived(SELF, root)) + line(title(SELF, '总管理')) + line(asst(SELF, 'm0', NOW - HOUR, { output: 25_000 })))
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const names = all.filter((a: any) => String(a.key).startsWith('toggle-')).map((a: any) => a.text as string)
+  expect(names).toEqual(['▾ 总管理'])
+  const row = all.find((a: any) => a.key === `row-${SELF}`)?.text as string
+  expect(amount(row)).toBe(1.5)
+  expect(row).toContain('含 1 个分叉')
+})
+
+test('同名但确实是不同的会话（每次单独启动的巡检）：名字后面加最短的区分，同一天写开始时刻，不同天写日期；时刻也一样就不加', async ($, on) => {
+  const a = 'f1f1f1f1-0000-0000-0000-000000000001'
+  const b = 'f2f2f2f2-0000-0000-0000-000000000002'
+  const c = 'f3f3f3f3-0000-0000-0000-000000000003'
+  const w = world(on, { now: NOW, self: SELF })
+  const at = (h: number, m: number) => { const d = new Date(NOW); d.setHours(h, m, 0, 0); return d.getTime() }
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, OUT1)))
+  w.put('proj-p', `${a}.jsonl`, line(title(a, '睡眠耗电巡检')) + line(asst(a, 'a1', Math.min(at(9, 5), NOW - 3 * HOUR), OUT1)))
+  w.put('proj-p', `${b}.jsonl`, line(title(b, '睡眠耗电巡检')) + line(asst(b, 'b1', Math.min(at(10, 40), NOW - 2 * HOUR), OUT1)))
+  // 别的名字只出现一次：不加
+  w.put('proj-p', `${c}.jsonl`, line(title(c, '只有一个')) + line(asst(c, 'c1', NOW - 2 * HOUR, OUT1)))
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const names = all.filter((x: any) => String(x.key).startsWith('toggle-')).map((x: any) => x.text as string)
+  const hm = (t: number) => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+  expect(names).toContain(`▸ 睡眠耗电巡检 ${hm(Math.min(at(9, 5), NOW - 3 * HOUR))}`)
+  expect(names).toContain(`▸ 睡眠耗电巡检 ${hm(Math.min(at(10, 40), NOW - 2 * HOUR))}`)
+  expect(names).toContain('▸ 只有一个')
 })

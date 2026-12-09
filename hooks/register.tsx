@@ -69,7 +69,7 @@ const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as num
 const contextA = atom({ plugin: 'usage-bar', key: 'context' } as const, null as Context | null)
 const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 // 字段变了就换 shape 标签，旧版本存下的值会被丢弃
-const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-5' })
+const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-6' })
 const summaryA = atom(
   { plugin: 'usage-bar', key: 'summary' } as const,
   { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {} } as Summary,
@@ -191,6 +191,36 @@ const noteContext = async ($: EngineInterface, c: { tokens?: number; window: num
   if (JSON.stringify(cur) !== JSON.stringify(next)) await update($, contextA, () => next)
 }
 
+// 列表里同名的几个对话（不是同一串分叉，确实是不同的会话，比如每次单独启动的巡检）：名字后面加最短的区分。
+// 同一天的写开始时刻，不在同一天的写日期，两样都有时都写
+const dupSuffixes = (rows: Row[]) => {
+  const out = new Map<string, string>()
+  const groups = new Map<string, Row[]>()
+  for (const r of rows) groups.set(r.title, [...(groups.get(r.title) ?? []), r])
+  const day = (t: number) => new Date(t).toDateString()
+  for (const g of groups.values()) {
+    if (g.length < 2) continue
+    const days = g.map(r => day(r.startAt))
+    const needDate = new Set(days).size > 1
+    const needTime = new Set(days).size < g.length
+    const labels = g.map(r => {
+      const d = new Date(r.startAt)
+      const date = `${d.getMonth() + 1}/${d.getDate()}`
+      const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      return [needDate ? date : '', needTime ? time : ''].filter(Boolean).join(' ')
+    })
+    // 连开始时刻都一样，加了也分不出来：不加
+    if (new Set(labels).size < 2) continue
+    g.forEach((r, i) => out.set(r.id, labels[i]!))
+  }
+  return out
+}
+// 名字放不下时截名字，区分用的后缀（时刻 / 日期）整段保留
+const titleWith = (r: Row, width: number, suffixes: Map<string, string>, isTerminal: boolean) => {
+  const sfx = suffixes.get(r.id)
+  return sfx ? `${clip(r.title, width - widthOf(` ${sfx}`, isTerminal), isTerminal)} ${sfx}` : clip(r.title, width, isTerminal)
+}
+
 const windowName = (suffix: string) =>
   (Object.hasOwn(WINDOW_NAMES, suffix) ? WINDOW_NAMES[suffix] : undefined) ??
   suffix.charAt(0).toUpperCase() + suffix.slice(1).replace(/_/g, ' ')
@@ -292,7 +322,7 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
 // 对话换了工作目录、记录文件搬到别处时，认 id 不认路径，不会重读也不会算两遍；
 // 对话被删除后摘要仍保留 RETAIN_DAYS 天，合计不会因为删对话而变小。
 // 摘要的算法变了就加一，旧摘要作废、全部重读。
-const DIGEST_V = 6
+const DIGEST_V = 7
 const RECENT = 16 // 同一条回复会按内容块写成相邻的几行，记住最近这么多条的 id 用来去重
 const MAX_SNAPS = 64
 const MAX_MARKS = 400
@@ -348,6 +378,8 @@ type Digest = {
   parent: string
   /** 是 app 里的“旁支提问”（Side chat）：边栏里不单列，统计时并进它派生自的对话 */
   isSide: boolean
+  /** 主记录里这个对话自己的第一条回复的时间；0 表示还没有 */
+  firstTs: number
 }
 
 const newFileState = (): FileState => ({ size: 0, offset: 0, mtimeMs: 0, recent: [], sumUsd: 0, lastTs: 0 })
@@ -370,6 +402,7 @@ const newDigest = (id: string, dir: string): Digest => ({
   inherit: [0, 0],
   parent: '',
   isSide: false,
+  firstTs: 0,
 })
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isMarks = (m: unknown): m is Mark[] =>
@@ -414,6 +447,7 @@ const subsOf = (dg: Digest) => Object.keys(dg.subs).map(rel => dg.subs[rel]!)
 const upgrade = (d: Digest) => {
   if (typeof d.parent !== 'string') d.parent = ''
   d.isSide = d.isSide === true
+  if (!isNum(d.firstTs)) d.firstTs = 0
   // 旧版本把一个子代理文件的用量整个记在它最后一条回复的时间上：照原样转成记号
   if (!isMarks(d.subMarks)) {
     d.subMarks = subsOf(d)
@@ -518,6 +552,7 @@ const parseLine = (line: string, dg: Digest, file: FileState, isMain: boolean, f
       (fast * (inp * pin + out * pout + cr * pread + c5m * pin * 1.25 + c1h * pin * 2)) / 1e6 +
       num(u.server_tool_use?.web_search_requests) * WEB_SEARCH_USD
     const ts = Date.parse(o.timestamp) || file.lastTs || fallbackTs
+    if (isMain && (!dg.firstTs || ts < dg.firstTs)) dg.firstTs = ts
     const effort = typeof o.effort === 'string' ? o.effort.slice(0, 16) : ''
     const key = clean(modelName(m.model) + (effort ? ` · ${effort}` : '') + (fast === 2 ? ' · fast' : ''))
     const b = slot(slot(dg.days, dayKey(ts), () => ({}) as Record<string, Bucket>), key, () => ({
@@ -1090,12 +1125,25 @@ async function scan($: EngineInterface) {
           usd,
           parts: [],
           sides: 0,
+          forks: 0,
+          startAt: dg.firstTs || dg.main.lastTs || dg.main.mtimeMs,
         },
       })
     }
 
     // 旁支提问（Side chat）在 app 的边栏里不是单独的对话：把它并进它派生自的那个对话。
     // 当前就在旁支里、或者那个对话已经不在统计里了，才单列一行。
+    // 把 from 那一行的金额、token、份额、后台请求加到 into 那一行上，from 不再单列
+    const mergeInto = (into: Draft, from: Draft) => {
+      for (const k of RANGE_KEYS) into.row.usd[k] += from.row.usd[k]
+      into.row.input += from.row.input
+      into.row.cacheRead += from.row.cacheRead
+      into.row.output += from.row.output
+      into.row.lastAt = Math.max(into.row.lastAt, from.row.lastAt)
+      into.bg += from.bg
+      for (const [key, v] of from.shares) into.shares.set(key, (into.shares.get(key) ?? 0) + v)
+      drafts.delete(from.dg.id)
+    }
     const homeOf = (d: Draft) => {
       let home = d
       for (let hops = 0; hops < 4 && home.dg.isSide && !home.row.isSelf; hops++) {
@@ -1115,15 +1163,38 @@ async function scan($: EngineInterface) {
         if (!up || up === home) break
         home = up
       }
-      for (const k of RANGE_KEYS) home.row.usd[k] += d.row.usd[k]
-      home.row.input += d.row.input
-      home.row.cacheRead += d.row.cacheRead
-      home.row.output += d.row.output
-      home.row.lastAt = Math.max(home.row.lastAt, d.row.lastAt)
+      mergeInto(home, d)
       home.row.sides += 1
-      home.bg += d.bg
-      for (const [key, v] of d.shares) home.shares.set(key, (home.shares.get(key) ?? 0) + v)
-      drafts.delete(d.dg.id)
+    }
+
+    // 从同一个对话分叉出来、标题没改的新会话（app 里接着同一件事开的分叉），在用户眼里还是那个对话：
+    // 顺着分叉关系找到最早那个同名的，整串并成一行。当前对话在这串里时，并到当前对话那一行（它要能展开、标强调色）
+    const nameOf = (d: Draft) => d.dg.title || d.dg.aiTitle
+    const chainRoot = (d: Draft) => {
+      let top = d
+      for (let hops = 0; hops < 16 && nameOf(d); hops++) {
+        const up = drafts.get(top.dg.parent)
+        if (!up || up === top || up.dg.isSide || nameOf(up) !== nameOf(d)) break
+        top = up
+      }
+      return top
+    }
+    const chains = new Map<Draft, Draft[]>()
+    for (const d of drafts.values()) {
+      if (d.dg.isSide) continue
+      const top = chainRoot(d)
+      chains.set(top, [...(chains.get(top) ?? []), d])
+    }
+    for (const [top, members] of chains) {
+      if (members.length < 2) continue
+      const into = members.find(m => m.row.isSelf) ?? top
+      for (const m of members) {
+        if (m === into) continue
+        mergeInto(into, m)
+        into.row.sides += m.row.sides
+        into.row.forks += 1 + m.row.forks
+        into.row.startAt = Math.min(into.row.startAt, m.row.startAt)
+      }
     }
 
     const rows: Row[] = []
@@ -1878,9 +1949,9 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
         {tokenCol(Box, Text, '输入', r.input)}
         {tokenCol(Box, Text, '缓存读', r.cacheRead)}
       </Box>
-      {r.sides > 0 ? (
+      {r.sides > 0 || r.forks > 0 ? (
         <Text dimColor size="footnote">
-          含 {r.sides} 个旁支提问
+          含 {[r.forks > 0 ? `${r.forks} 个分叉` : '', r.sides > 0 ? `${r.sides} 个旁支提问` : ''].filter(Boolean).join('、')}
         </Text>
       ) : null}
       {parts.length > 0 ? (
@@ -2222,6 +2293,7 @@ export const register: Register = on => {
     // 小组件：只画一眼能看完的内容
     if (e.props.placement === 'widget') {
       const top = rows.filter(r => r.usd.today >= 0.005).sort((a, b) => b.usd.today - a.usd.today)
+      const topSuffix = dupSuffixes(top.slice(0, 4))
       return (
         <Box flexDirection="column">
           <Text>
@@ -2232,7 +2304,7 @@ export const register: Register = on => {
           </Text>
           {top.slice(0, 4).map(r => (
             <Text key={r.id}>
-              <Text dimColor={!r.isSelf}>{clip(r.title, 14, isTerminal)} </Text>
+              <Text dimColor={!r.isSelf}>{titleWith(r, 14, topSuffix, isTerminal)} </Text>
               <Text color={spendColor(r.usd.today, perPct)}>≈{fmtUsd(r.usd.today)}</Text>
             </Text>
           ))}
@@ -2272,6 +2344,7 @@ export const register: Register = on => {
     const folder = view.isGrouped ? view.folder : null
     const isFolderList = view.isGrouped && folder === null
     const list = (folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort)
+    const listSuffix = dupSuffixes(list)
     const unlistedRows = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
     // 自动折叠：有走势图时默认只列 LIST_FOLDED 个，保证最下面的走势图露在面板里
     const fitCount = trend ? LIST_FOLDED : list.length
@@ -2464,7 +2537,7 @@ export const register: Register = on => {
               const isOpen = view.expanded === r.id || (view.expanded === 'self' && r.isSelf)
               const tag = r.isGone ? ' · 已删除' : ''
               const arrow = isOpen ? '▾ ' : '▸ '
-              const name = clip(r.title, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`), isTerminal) + tag
+              const name = titleWith(r, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`), listSuffix, isTerminal) + tag
               return (
                 <Box key={`row-${r.id}`} flexDirection="column" gap="xs">
                   <Box flexDirection="row" justifyContent="space-between" gap={1}>
