@@ -46,7 +46,14 @@ const PRICES: [string, number, number, number][] = [
   ['haiku', 0.8, 4, 0.08],
 ]
 const DEFAULT_PRICE: [string, number, number, number] = ['opus-5-5', 4, 20, 0.2]
-const priceOf = (model: string) => PRICES.find(p => model.includes(p[0])) ?? DEFAULT_PRICE
+// 按提示长度分档的模型：[模型名包含, 提示 token 数超过多少, 输入, 输出, 缓存读取]。
+// 提示 = 未缓存输入 + 缓存读 + 缓存写；超过了整条都按高档价，缓存写也按高档的输入价折算
+const LONG_PRICES: [string, number, number, number, number][] = [['haiku-5-5', 100_000, 0.5, 2.5, 0.05]]
+const priceOf = (model: string, prompt = 0): [string, number, number, number] => {
+  const long = LONG_PRICES.find(p => model.includes(p[0]) && prompt > p[1])
+  if (long) return [long[0], long[2], long[3], long[4]]
+  return PRICES.find(p => model.includes(p[0])) ?? DEFAULT_PRICE
+}
 
 // ───────── 状态 ─────────
 const PANE = 'usage-all'
@@ -499,13 +506,13 @@ const parseLine = (line: string, dg: Digest, file: FileState, isMain: boolean, f
     file.recent.push(m.id)
     if (file.recent.length > RECENT) file.recent.shift()
     if (isMain && typeof o.cwd === 'string' && o.cwd) dg.cwd = clean(o.cwd.slice(0, 400))
-    const [, pin, pout, pread] = priceOf(m.model)
     const fast = u.speed === 'fast' ? 2 : 1
     const cr = num(u.cache_read_input_tokens)
     const cw = num(u.cache_creation_input_tokens)
     const c1h = Math.min(cw, num(u.cache_creation?.ephemeral_1h_input_tokens))
     const c5m = cw - c1h
     const inp = num(u.input_tokens)
+    const [, pin, pout, pread] = priceOf(m.model, inp + cr + cw)
     const out = num(u.output_tokens)
     const usd =
       (fast * (inp * pin + out * pout + cr * pread + c5m * pin * 1.25 + c1h * pin * 2)) / 1e6 +

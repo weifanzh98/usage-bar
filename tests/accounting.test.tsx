@@ -706,3 +706,35 @@ test('当前就在旁支提问里：这一行单列，那一行“本对话”�
   await band.unmount()
   expect(text).toContain('本对话 ≈$0.50')
 })
+
+test('Haiku 5.5 按每条请求的提示长度分档：不超过 10 万 token 用低档价，超过了整条（含缓存读写）用高档价；没单列的旧模型按同族标价', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  const haiku = (id: string, u: Record<string, number>, model = 'claude-haiku-5-5') => {
+    const a = asst(SELF, id, NOW - HOUR, u)
+    return line({ ...a, message: { ...a.message, model } })
+  }
+  w.put(
+    'proj-a',
+    `${SELF}.jsonl`,
+    // 9 万提示（1 万未缓存 + 7 万缓存读 + 1 万 5 分钟缓存写），输出 1 万：
+    // 低档 $0.10/$0.50/读 $0.01：0.001 + 0.0007 + 0.00125 + 0.005 = $0.00795
+    haiku('h1', { input: 10_000, cacheRead: 70_000, cache5m: 10_000, output: 10_000 }) +
+      // 11 万提示（1 万 + 9 万读 + 1 万 1 小时写），输出 1 万：
+      // 高档 $0.50/$2.50/读 $0.05：0.005 + 0.0045 + 0.01 + 0.025 = $0.0445
+      haiku('h2', { input: 10_000, cacheRead: 90_000, cache1h: 10_000, output: 10_000 }) +
+      // 正好 10 万不算超过：低档 0.01 + 0.005 = $0.015
+      haiku('h3', { input: 100_000, output: 10_000 }) +
+      // 表里没单列的模型落到同族那一行：Opus 4.8 $5/$25，Fable 5.1 $10/$50
+      haiku('o1', { input: 100_000, output: 10_000 }, 'claude-opus-4-8') +
+      haiku('f1', { input: 100_000, output: 10_000 }, 'claude-fable-5-1'),
+  )
+  await start($, w)
+
+  const dg = w.digests()[SELF]
+  const day = Object.keys(dg.days)[0]!
+  const usd = (k: string) => dg.days[day][k].usd as number
+  expect(near(usd('Haiku 5.5 · medium'), 0.00795 + 0.0445 + 0.015)).toBe(true)
+  expect(near(usd('Opus 4.8 · medium'), 0.5 + 0.25)).toBe(true)
+  expect(near(usd('Fable 5.1 · medium'), 1 + 0.5)).toBe(true)
+  expect(w.logs).toEqual([])
+})
