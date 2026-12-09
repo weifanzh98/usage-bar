@@ -661,7 +661,7 @@ test('旁支提问（Side chat）并进它派生自的对话；所属对话不�
       line(title(orphan, 'btw: 没有家的旁支')) +
       line(asst(orphan, 'o1', NOW - HOUR, OUT1)),
   )
-  // 普通的分叉（不是旁支提问）：照常单列
+  // 改了名的分叉（不是旁支提问，标题也和来源不同）：照常单列；标题没改的分叉会并进来源（见后面的测试，用户 12-09 嫌重复）
   w.put(
     'proj-b',
     `${fork}.jsonl`,
