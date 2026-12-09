@@ -69,7 +69,7 @@ const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as num
 const contextA = atom({ plugin: 'usage-bar', key: 'context' } as const, null as Context | null)
 const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 // 字段变了就换 shape 标签，旧版本存下的值会被丢弃
-const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-6' })
+const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-7' })
 const summaryA = atom(
   { plugin: 'usage-bar', key: 'summary' } as const,
   { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {} } as Summary,
@@ -197,6 +197,30 @@ const noteContext = async ($: EngineInterface, c: { tokens?: number; window: num
       : null
   const cur = await read($, contextA)
   if (JSON.stringify(cur) !== JSON.stringify(next)) await update($, contextA, () => next)
+}
+
+// 按侧栏嵌套排好的列表：每个会话后面紧跟它的子会话（再往下的照样跟着），同级保持传进来的顺序。
+// 主管不在列表里的子会话顶格；万一嵌套成了环，也都列出来，一个不丢
+const treeOrder = (list: Row[]) => {
+  const bySid = new Map(list.filter(r => r.sid).map(r => [r.sid, r] as const))
+  const kids = new Map<Row, Row[]>()
+  const roots: Row[] = []
+  for (const r of list) {
+    const up = r.up ? bySid.get(r.up) : undefined
+    if (up && up !== r) kids.set(up, [...(kids.get(up) ?? []), r])
+    else roots.push(r)
+  }
+  const out: Row[] = []
+  const seen = new Set<Row>()
+  const walk = (r: Row) => {
+    if (seen.has(r)) return
+    seen.add(r)
+    out.push(r)
+    for (const k of kids.get(r) ?? []) walk(k)
+  }
+  for (const r of roots) walk(r)
+  for (const r of list) walk(r)
+  return out
 }
 
 // 列表里同名的几个对话（不是同一串分叉，确实是不同的会话，比如每次单独启动的巡检）：名字后面加最短的区分。
@@ -649,6 +673,71 @@ let scannedTranscript: string | null = null
 // 压缩窗口（引擎的 rawMaxTokens）：要估一遍整段对话，不便宜，所以记下来，
 // 模型窗口变了（换模型）、换了对话、或者过了 5 分钟（设置可能改了）才重新问
 let compactWin: { window: number; value: number | null; at: number } | null = null
+// 桌面版侧栏的嵌套（谁是谁派出来的子会话）：只在桌面版自己的会话元数据里有，记录文件里没有。
+// 每个侧栏会话一个 local_*.json，在 %LOCALAPPDATA%/Claude-Data/claude_*/claude-code-sessions/<账号>/<组织>/ 下
+// （Windows 桌面版的数据目录；插件读不到引擎程序路径那个变量，只能按这个找）；只读。
+// 读到的是：会话 id、嵌在谁下面（spawnedFrom）、用过的记录文件（cliSessionId 和以前的几个）。
+// 文件没变（大小和修改时间一样）就不重新解析；格式是桌面版内部的，读不到就当没有层级，照旧平铺
+type MetaFile = { size: number; mtimeMs: number; sid: string; up: string; clis: string[] }
+const metaFiles = new Map<string, MetaFile>()
+let metaBases: string[] | undefined
+const sessionTree = async ($: EngineInterface) => {
+  const out = new Map<string, { sid: string; up: string }>()
+  try {
+    const dirsIn = async (dir: string) => {
+      try {
+        return (await $.fs.list(dir)).filter(f => f.kind === 'dir').map(f => `${dir}/${f.name}`)
+      } catch {
+        return []
+      }
+    }
+    if (metaBases === undefined) {
+      const local = String((await $.env.get('LOCALAPPDATA')) ?? '').replace(/\\/g, '/')
+      metaBases = local ? (await dirsIn(`${local}/Claude-Data`)).map(d => `${d}/claude-code-sessions`) : []
+    }
+    const seen = new Set<string>()
+    for (const account of (await Promise.all(metaBases.map(dirsIn))).flat()) {
+      for (const org of await dirsIn(account)) {
+        let entries: Awaited<ReturnType<EngineInterface['fs']['list']>> = []
+        try {
+          entries = await $.fs.list(org)
+        } catch {
+          continue
+        }
+        for (const f of entries) {
+          if (f.kind !== 'file' || !f.name.startsWith('local_') || !f.name.endsWith('.json')) continue
+          const path = `${org}/${f.name}`
+          seen.add(path)
+          let m = metaFiles.get(path)
+          if (!m || m.size !== f.size || m.mtimeMs !== f.mtimeMs) {
+            try {
+              const j = JSON.parse(await $.fs.read(path)) as Record<string, any>
+              const prior: unknown[] = Array.isArray(j.priorCliSessionIds) ? j.priorCliSessionIds : []
+              m = {
+                size: f.size,
+                mtimeMs: f.mtimeMs,
+                sid: typeof j.sessionId === 'string' ? j.sessionId : '',
+                up: typeof j.spawnedFrom?.sessionId === 'string' ? j.spawnedFrom.sessionId : '',
+                clis: [j.cliSessionId, j.lastAssistantCliSessionId, ...prior].filter(
+                  (c): c is string => typeof c === 'string' && c !== '',
+                ),
+              }
+            } catch {
+              continue // 正在被桌面版改写、半截的：下一轮再读
+            }
+            metaFiles.set(path, m)
+          }
+          if (!m.sid) continue
+          for (const c of m.clis) if (!out.has(c)) out.set(c, { sid: m.sid, up: m.up })
+        }
+      }
+    }
+    for (const p of [...metaFiles.keys()]) if (!seen.has(p)) metaFiles.delete(p)
+  } catch {
+    // 读不到就没有层级
+  }
+  return out
+}
 const COMPACT_TTL = 5 * 60_000
 const compactWindowOf = async ($: EngineInterface, window: number): Promise<number | null> => {
   const t = await $.clock.now()
@@ -1041,7 +1130,7 @@ async function scan($: EngineInterface) {
     if (me && me.snaps.length === 0 && num(me.inherit?.[0]) > 0 && liveStart === me.inherit[0] && num(liveUsd) >= num(me.inherit[1])) {
       sum.base = num(me.inherit[1])
     }
-    type Draft = { dg: Digest; row: Row; shares: Map<string, number>; bg: number }
+    type Draft = { dg: Digest; row: Row; shares: Map<string, number>; bg: number; ids: string[] }
     const drafts = new Map<string, Draft>()
     for (const dg of digests.values()) {
       const isSelf = dg.id === selfId
@@ -1137,6 +1226,7 @@ async function scan($: EngineInterface) {
         dg,
         shares,
         bg,
+        ids: [dg.id],
         row: {
           id: dg.id,
           title: dg.title || dg.aiTitle || dg.prompt || dg.id.slice(0, 8),
@@ -1152,6 +1242,8 @@ async function scan($: EngineInterface) {
           sides: 0,
           forks: 0,
           startAt: dg.firstTs || dg.main.lastTs || dg.main.mtimeMs,
+          sid: '',
+          up: '',
         },
       })
     }
@@ -1167,6 +1259,7 @@ async function scan($: EngineInterface) {
       into.row.lastAt = Math.max(into.row.lastAt, from.row.lastAt)
       into.bg += from.bg
       for (const [key, v] of from.shares) into.shares.set(key, (into.shares.get(key) ?? 0) + v)
+      into.ids.push(...from.ids)
       drafts.delete(from.dg.id)
     }
     const homeOf = (d: Draft) => {
@@ -1220,6 +1313,31 @@ async function scan($: EngineInterface) {
         into.row.forks += 1 + m.row.forks
         into.row.startAt = Math.min(into.row.startAt, m.row.startAt)
       }
+    }
+
+    // 桌面版侧栏：每一行认出它是侧栏里的哪个会话、嵌在谁下面（列表按这个缩进）。
+    // 同一个侧栏会话用过的几个记录文件（/clear 以后、接着开的）也并成一行：侧栏里它只有一项
+    const tree = await sessionTree($)
+    if (isStale()) return
+    const bySid = new Map<string, Draft>()
+    for (const d of [...drafts.values()]) {
+      if (!drafts.has(d.dg.id)) continue
+      const hit = d.ids.map(id => tree.get(id)).find(h => h !== undefined)
+      if (!hit) continue
+      d.row.sid = hit.sid
+      d.row.up = hit.up
+      const other = bySid.get(hit.sid)
+      if (!other) {
+        bySid.set(hit.sid, d)
+        continue
+      }
+      const into = d.row.isSelf ? d : other
+      const from = into === d ? other : d
+      mergeInto(into, from)
+      into.row.sides += from.row.sides
+      into.row.forks += from.row.forks
+      into.row.startAt = Math.min(into.row.startAt, from.row.startAt)
+      bySid.set(hit.sid, into)
     }
 
     const rows: Row[] = []
@@ -2369,7 +2487,8 @@ export const register: Register = on => {
     // 点进去的文件夹只在分组视图里作数：不分组时不管状态里留着什么，都列全部对话
     const folder = view.isGrouped ? view.folder : null
     const isFolderList = view.isGrouped && folder === null
-    const list = (folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort)
+    // 按侧栏的嵌套排：子会话紧跟在它的主管下面，同级之间照常按金额或时间排
+    const list = treeOrder((folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort))
     const listSuffix = dupSuffixes(list)
     const unlistedRows = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
     // 自动折叠：有走势图时默认只列 LIST_FOLDED 个，保证最下面的走势图露在面板里
@@ -2385,6 +2504,15 @@ export const register: Register = on => {
       shown = [...shown.slice(0, cap - 1), me]
     }
     const restUsd = rest.reduce((n, r) => n + r.usd[range], 0)
+    // 缩进几层：主管也列在上面时才缩进；主管不在这个范围里（或者被折叠了）就顶格单列
+    const depthOf = new Map<Row, number>()
+    const shownBySid = new Map(shown.filter(r => r.sid).map(r => [r.sid, r] as const))
+    for (const r of shown) {
+      const up = r.up ? shownBySid.get(r.up) : undefined
+      depthOf.set(r, up && up !== r && depthOf.has(up) ? depthOf.get(up)! + 1 : 0)
+    }
+    // 每层缩进一格半（终端两格），最多缩三层，窄面板里名字不会被挤没
+    const indentOf = (r: Row) => Math.min(depthOf.get(r) ?? 0, 3) * (isTerminal ? 2 : 1.5)
     // 超出列表上限、只计入合计的更早对话；点进某个文件夹时不显示这一行
     const unlisted = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
 
@@ -2563,9 +2691,10 @@ export const register: Register = on => {
               const isOpen = view.expanded === r.id || (view.expanded === 'self' && r.isSelf)
               const tag = r.isGone ? ' · 已删除' : ''
               const arrow = isOpen ? '▾ ' : '▸ '
-              const name = titleWith(r, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`), listSuffix, isTerminal) + tag
+              const indent = indentOf(r)
+              const name = titleWith(r, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`) - indent, listSuffix, isTerminal) + tag
               return (
-                <Box key={`row-${r.id}`} flexDirection="column" gap="xs">
+                <Box key={`row-${r.id}`} flexDirection="column" gap="xs" paddingLeft={indent}>
                   <Box flexDirection="row" justifyContent="space-between" gap={1}>
                     <Box {...squeezable}>
                       {/* 当前对话不另写“当前”两个字（窄面板里太占地方），箭头用强调色标出来 */}

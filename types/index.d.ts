@@ -29,6 +29,10 @@ export type Row = {
   forks: number
   /** 对话第一条回复的时间；同名的几个对话靠它区分 */
   startAt: number
+  /** 桌面版里的会话 id（侧栏的一项）；终端里开的、读不到桌面版元数据时是空的 */
+  sid: string
+  /** 侧栏里它嵌在哪个会话下面（那个会话的 sid）；顶层的是空的 */
+  up: string
 }
 export type Summary = {
   usd: Amounts

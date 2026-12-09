@@ -816,3 +816,85 @@ test('同名但确实是不同的会话（每次单独启动的巡检）：名�
   expect(names).toContain(`▸ 睡眠耗电巡检 ${hm(Math.min(at(10, 40), NOW - 2 * HOUR))}`)
   expect(names).toContain('▸ 只有一个')
 })
+
+test('按侧栏的嵌套排（用户 12-10）：子会话缩进挂在主管下面，嵌几层缩几层；主管那一行只算它自己的', async ($, on) => {
+  const boss = 'b0b0b0b0-0000-0000-0000-000000000001'
+  const kid = 'b1b1b1b1-0000-0000-0000-000000000002'
+  const grand = 'b2b2b2b2-0000-0000-0000-000000000003'
+  const other = 'b3b3b3b3-0000-0000-0000-000000000004'
+  const usd = (n: number) => ({ output: 50_000 * n })
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '总管理')) + line(asst(boss, 'x1', NOW - HOUR, usd(3))))
+  w.put('proj-m', `${kid}.jsonl`, line(title(kid, '控制中心')) + line(asst(kid, 'k1', NOW - HOUR, usd(1))))
+  w.put('proj-m', `${grand}.jsonl`, line(title(grand, '远程执行管理')) + line(asst(grand, 'g1', NOW - HOUR, usd(2))))
+  w.put('proj-o', `${other}.jsonl`, line(title(other, '别的事')) + line(asst(other, 'o1', NOW - HOUR, usd(2.5))))
+  w.meta('s-boss', [boss])
+  w.meta('s-kid', [kid], 's-boss')
+  w.meta('s-grand', [grand], 's-kid')
+  w.meta('s-other', [other])
+  await start($, w)
+  const look = async () => {
+    const ui = await $.ui.mount(PANE)
+    const all = await ui.findAll({})
+    await ui.unmount()
+    const names = all.filter((x: any) => String(x.key).startsWith('toggle-')).map((x: any) => x.text as string)
+    const pad = (id: string) => (all.find((x: any) => x.key === `row-${id}`) as any)?.props.paddingLeft ?? 0
+    return { names, pad, all }
+  }
+  const { names, pad, all } = await look()
+  // 按金额排：总管理 $3 在别的事 $2.5 前面；它的子会话、孙会话紧跟着它，不按自己的金额散开
+  const order = ['总管理', '控制中心', '远程执行管理', '别的事'].map(n => names.findIndex(x => x.endsWith(n)))
+  expect(order.every(i => i >= 0)).toBe(true)
+  expect([...order].sort((a, b) => a - b)).toEqual(order)
+  expect(pad(boss)).toBe(0)
+  expect(pad(kid)).toBe(1.5)
+  expect(pad(grand)).toBe(3)
+  expect(pad(other)).toBe(0)
+  // 主管那一行只算它自己的 $3，不把下属加进去
+  const texts = all.map((x: any) => x.text)
+  expect(texts).toContain('≈$3.00')
+  expect(texts).not.toContain('≈$6.00')
+
+})
+
+test('同一个侧栏会话用过的几个记录文件（/clear 以后接着开的）并成一行；读不到桌面版元数据时照旧平铺', async ($, on) => {
+  const old = 'c0c0c0c0-0000-0000-0000-000000000001'
+  const cur = 'c1c1c1c1-0000-0000-0000-000000000002'
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put('proj-m', `${old}.jsonl`, line(title(old, '旧标题')) + line(asst(old, 'o1', NOW - 2 * HOUR, OUT1)))
+  w.put('proj-m', `${cur}.jsonl`, line(title(cur, '总管理')) + line(asst(cur, 'c1', NOW - HOUR, { output: 100_000 })))
+  w.meta('s-main', [cur, old])
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const names = all.filter((x: any) => String(x.key).startsWith('toggle-')).map((x: any) => x.text as string)
+  expect(names.filter(n => n.endsWith('总管理') || n.endsWith('旧标题')).length).toBe(1)
+  expect(all.map((x: any) => x.text)).toContain('≈$3.00')
+})
+
+test('主管不在这个时间范围里（今天没用量）：子会话照样列出、顶格；孙会话照样挂在子会话下面', async ($, on) => {
+  const boss = 'd0d0d0d0-0000-0000-0000-000000000001'
+  const kid = 'd1d1d1d1-0000-0000-0000-000000000002'
+  const grand = 'd2d2d2d2-0000-0000-0000-000000000003'
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '总管理')) + line(asst(boss, 'x1', NOW - 3 * DAY, OUT1)), NOW - 3 * DAY)
+  w.put('proj-m', `${kid}.jsonl`, line(title(kid, '控制中心')) + line(asst(kid, 'k1', NOW - HOUR, OUT1)))
+  w.put('proj-m', `${grand}.jsonl`, line(title(grand, '远程执行管理')) + line(asst(grand, 'g1', NOW - HOUR, OUT1)))
+  w.meta('s-boss', [boss])
+  w.meta('s-kid', [kid], 's-boss')
+  w.meta('s-grand', [grand], 's-kid')
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const names = all.filter((x: any) => String(x.key).startsWith('toggle-')).map((x: any) => x.text as string)
+  const pad = (id: string) => (all.find((x: any) => x.key === `row-${id}`) as any)?.props.paddingLeft ?? 0
+  expect(names.some(n => n.endsWith('总管理'))).toBe(false)
+  expect(names.some(n => n.endsWith('控制中心'))).toBe(true)
+  expect(pad(kid)).toBe(0)
+  expect(pad(grand)).toBe(1.5)
+})

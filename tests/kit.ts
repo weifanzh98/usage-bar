@@ -5,6 +5,7 @@ import type { On } from 'claude-code'
 
 export const ROOT = 'C:/Users/u/.claude/projects'
 export const DAY = 86400000
+export const META_HOME = 'C:/Users/u/AppData/Local'
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -110,6 +111,8 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     compactWindow: undefined as number | undefined,
     /** 带 breakdown 问过几次（这一问要估整段对话，不能每次都问） */
     breakdownCalls: 0,
+    /** %LOCALAPPDATA%（桌面版的会话元数据在它下面的 Claude-Data 里）；不设表示读不到元数据 */
+    localAppData: undefined as string | undefined,
     /** 账号用量接口的应答；null 表示没有登录凭证 */
     plan: null as Record<string, unknown> | null,
   }
@@ -164,6 +167,7 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     store.set(e.key, JSON.parse(JSON.stringify(e.value)))
     return { value: undefined }
   })
+  on('env.get', (_, e: any) => ({ value: (e?.name === 'LOCALAPPDATA' ? state.localAppData : undefined) as never }))
   on('session.info', () => ({ value: { transcriptPath: state.selfPath } as never }))
   on('session.usage', (_, e: any) => {
     if (state.isUsageBroken) throw new Error('usage unavailable')
@@ -248,6 +252,16 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
         files.delete(p)
         mtimes.delete(p)
       }
+    },
+    /** 桌面版侧栏的一个会话：sid、它的记录文件、嵌在哪个会话下面（顺带设好 localAppData） */
+    meta: (sid: string, clis: string[], up = '', mtime = opts.now - 1000) => {
+      state.localAppData = META_HOME
+      const p = `${META_HOME}/Claude-Data/claude_x/claude-code-sessions/acc/org/local_${sid}.json`
+      const [cli, ...prior] = clis
+      const body: Record<string, unknown> = { sessionId: `local_${sid}`, cliSessionId: cli, priorCliSessionIds: prior }
+      if (up) body.spawnedFrom = { sessionId: `local_${up}`, sideSession: true }
+      files.set(p, enc.encode(JSON.stringify(body)))
+      mtimes.set(p, mtime)
     },
     size: (dir: string, name: string) => files.get(path(dir, name))?.length ?? -1,
     digests: () => (store.get('digests') ?? {}) as Record<string, any>,
