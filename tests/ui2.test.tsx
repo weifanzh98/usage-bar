@@ -667,3 +667,16 @@ test('一轮扫描出了错：面板写明“读取对话记录出错”，对�
   expect(v.has('读取对话记录出错')).toBe(false)
   expect(v.rows).toEqual([`▸ ${bad.slice(0, 8)}`, '▾ 本对话'])
 })
+
+test('缩进的行展开详情：卡片宽度扣掉缩进，份额行按卡片实际的宽度省占比、截名字（用户 12-10 截图里被挤成两行）', async ($, on) => {
+  const w = cardWorld(on, NOW - 30_000)
+  const boss = 'b9b9b9b9-0000-0000-0000-000000000009'
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '主管')) + line(asst(boss, 'b1', NOW - 60_000, { output: 50_000 })))
+  w.meta('s-boss', [boss])
+  w.meta('s-self', [SELF], 's-boss')
+  await start($, w)
+  // 本对话缩进一层（桌面端一格半）：30 格的面板里，卡片按 28 格面板的宽度排（名字截得更短），不按 30 格
+  const c = await card($, 'desktop', 30)
+  expect(c.folder).toEqual(['my-awesome…', '合计≈$1,421.84'])
+  expect(c.parts[0]).toEqual(['● Opus 5.5 · medium ·…', '$1,234.56'])
+})

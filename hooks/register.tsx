@@ -913,7 +913,19 @@ async function listSubs($: EngineInterface, base: string) {
   return out
 }
 
+// 12-10 调试时留在共享存档里的几个键：每个进程顺手删一次（软件开发管理定：随正常发版带上，不单独部署）
+let isDebugKeysCleared = false
 async function scan($: EngineInterface) {
+  if (!isDebugKeysCleared) {
+    isDebugKeysCleared = true
+    for (const k of ['treeProbe', 'treeDiag', 'helloProbe']) {
+      try {
+        await $.store.delete(k)
+      } catch {
+        // 删不掉就留着，不影响什么
+      }
+    }
+  }
   // 上一轮还没完就先记一笔，等它完了再补一轮；超过 5 分钟没有任何进展的那一轮不再等，由这一轮顶替
   if (isScanning && knownNow - scanBeatAt < 300_000) {
     isRescanWanted = true
@@ -2819,7 +2831,8 @@ export const register: Register = on => {
                     </Box>
                   </Box>
                   {isOpen
-                    ? sessionDetail(Box, Text, Svg, r, now, cells, isTerminal, perPct)
+                    ? // 缩进的行，卡片跟着往右缩：可用的宽度要扣掉缩进，不然份额那几行会被挤成两行
+                      sessionDetail(Box, Text, Svg, r, now, Math.max(12, cells - Math.ceil(indent)), isTerminal, perPct)
                     : null}
                 </Box>
               )
