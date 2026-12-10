@@ -61,7 +61,7 @@ const BG = '后台请求'
 const DAY = 86400000
 const ACTIVE_MS = 36 * 3600 * 1000 // 这段时间内动过的对话才去翻它的子代理目录
 const STORE_BUDGET = 3_000_000 // 摘要存盘的字符数上限，留在引擎 4 MiB 限制以内
-const zero = (): Amounts => ({ today: 0, week: 0, month: 0, all: 0 })
+const zero = (): Amounts => ({ today: 0, week: 0, month: 0, all: 0, cycle: 0 })
 
 const limitsA = atom({ plugin: 'usage-bar', key: 'limits' } as const, [] as Limit[])
 const tokensA = atom({ plugin: 'usage-bar', key: 'tokens' } as const, { input: 0, output: 0 } as Tokens)
@@ -69,11 +69,11 @@ const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as num
 const contextA = atom({ plugin: 'usage-bar', key: 'context' } as const, null as Context | null)
 const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 // 字段变了就换 shape 标签，旧版本存下的值会被丢弃
-const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-8' })
+const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-9' })
 const summaryA = atom(
   { plugin: 'usage-bar', key: 'summary' } as const,
-  { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {} } as Summary,
-  { shape: 'summary-7' },
+  { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {}, cycleFrom: 0 } as Summary,
+  { shape: 'summary-8' },
 )
 const viewA = atom(
   { plugin: 'usage-bar', key: 'view' } as const,
@@ -114,6 +114,8 @@ const familyColor = (name: string, effort: string, i: number) => {
 const segColor = (label: string, i: number) =>
   label === BG ? '#8A8A8A' : label === '其他' ? '#BDBDBD' : familyColor(label.split('·')[0] ?? '', label.split('·')[1] ?? '', i)
 const RANGE_KEYS = ['today', 'week', 'month', 'all'] as const
+// 每行、合计里记的几种金额：四个范围，加上顶部那格的「本周期」
+const AMOUNT_KEYS = [...RANGE_KEYS, 'cycle'] as const
 // 控制区里的范围按钮只写一个字，和排序、分组挤在窄面板的一行里（「周」是近 7 天，不是限额的本周）
 const RANGE_TABS: Record<Range, string> = { today: '日', week: '周', month: '月', all: '全部' }
 const RANGES: [Range, string][] = [
@@ -1186,13 +1188,18 @@ async function scan($: EngineInterface) {
     const today = dayKey(now)
     const weekFrom = dayBefore(now, 6)
     const monthFrom = dayBefore(now, 29)
+    // 本周期：每周额度这一轮从上次重置开始（重置时刻往前推 7 天），和走势图的「周期」是同一个。
+    // 摘要按本地日期记账，所以从开始那天起整天算（开始那天重置之前的几个小时也算进去）
+    const cycleFrom = cycleStartOf(await read($, limitsA), now)
+    const cycleDay = cycleFrom > 0 ? dayKey(cycleFrom) : ''
     const add = (a: Amounts, day: string, v: number) => {
       a.all += v
       if (day >= monthFrom) a.month += v
       if (day >= weekFrom) a.week += v
       if (day === today) a.today += v
+      if (cycleDay && day >= cycleDay) a.cycle += v
     }
-    const sum: Summary = { usd: zero(), tok: zero(), pending, since: tightenedTo, failed: false, scannedAt: now, base: 0, days: {} }
+    const sum: Summary = { usd: zero(), tok: zero(), pending, since: tightenedTo, failed: false, scannedAt: now, base: 0, days: {}, cycleFrom }
     // 每天的合计只留最近 9 天：一轮限额最长 7 天，够估算换算比例
     const daysFrom = dayBefore(now, 8)
     const addDay = (day: string, v: number) => {
@@ -1290,7 +1297,7 @@ async function scan($: EngineInterface) {
         settle(liveUsd, dg.main.sumUsd + subsIn(0, Infinity), Infinity, liveStart, listedSince(dg, liveStart), day)
       }
 
-      for (const k of RANGE_KEYS) {
+      for (const k of AMOUNT_KEYS) {
         sum.usd[k] += usd[k]
         sum.tok[k] += tok[k]
       }
@@ -1325,7 +1332,7 @@ async function scan($: EngineInterface) {
     // 当前就在旁支里、或者那个对话已经不在统计里了，才单列一行。
     // 把 from 那一行的金额、token、份额、后台请求加到 into 那一行上，from 不再单列
     const mergeInto = (into: Draft, from: Draft) => {
-      for (const k of RANGE_KEYS) into.row.usd[k] += from.row.usd[k]
+      for (const k of AMOUNT_KEYS) into.row.usd[k] += from.row.usd[k]
       into.row.input += from.row.input
       into.row.cacheRead += from.row.cacheRead
       into.row.output += from.row.output
@@ -1570,6 +1577,11 @@ const limitRank = (kind: string) => (kind.startsWith('five_hour') ? 0 : kind.sta
 const byLimitOrder = (x: Limit, y: Limit) =>
   limitRank(x.kind) - limitRank(y.kind) || (x.kind < y.kind ? -1 : x.kind > y.kind ? 1 : 0)
 const resetsOf = (l: Limit) => (l.resetsAt ? Date.parse(l.resetsAt) : NaN)
+// 本周期从哪一刻开始：还在走的每周窗口的重置时刻往前推 7 天；没有这样的读数就是 0
+const cycleStartOf = (limits: Limit[], now: number) => {
+  const l = limits.find(x => x.kind === 'seven_day' && resetsOf(x) > now)
+  return l ? resetsOf(l) - 7 * DAY : 0
+}
 const mergeLimits = (a: Limit[], b: Limit[], now: number): Limit[] => {
   const out = new Map<string, Limit>()
   for (const l of [...a, ...b]) {
@@ -2609,7 +2621,10 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" gap={1}>
           {statTile(Box, Text, 'today', '今日', sum.usd.today, rows.filter(r => r.usd.today >= 0.005).length)}
-          {statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
+          {/* 右边那格：有每周额度时写本周期（和下面的进度、走势图同一轮），没有时退回近 7 天 */}
+          {sum.cycleFrom > 0
+            ? statTile(Box, Text, 'week', '本周期', sum.usd.cycle, rows.filter(r => r.usd.cycle >= 0.005).length)
+            : statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
         </Box>
         {rule('rule-tiles')}
 

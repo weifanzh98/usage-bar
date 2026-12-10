@@ -6,7 +6,7 @@ export type Context = { tokens: number; window: number; percent: number }
 export type Share = { label: string; usd: number }
 export type Range = 'today' | 'week' | 'month' | 'all'
 /** 同一个量在四个时间范围里的值 */
-export type Amounts = { today: number; week: number; month: number; all: number }
+export type Amounts = { today: number; week: number; month: number; all: number; cycle: number }
 export type Row = {
   id: string
   title: string
@@ -47,6 +47,8 @@ export type Summary = {
   failed: boolean
   /** 最近一轮扫描是什么时候完成的；0 表示这个对话里还没扫完过一轮 */
   scannedAt: number
+  /** 本周期（每周额度这一轮）从哪一刻开始；没有每周限额读数时是 0，顶部那格退回「近 7 天」 */
+  cycleFrom: number
   /** 本对话是分叉出来的、还没退出过时：实时总账里属于父对话的那部分金额；否则是 0 */
   base: number
   /** 最近 9 天每天的合计（本地日期 → 美元），用来估算每 1% 周额度值多少钱 */

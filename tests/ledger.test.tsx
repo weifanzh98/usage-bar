@@ -507,3 +507,24 @@ test('主记录有一轮没读成、下一轮才读到：子代理的用量照�
   // 和上面那条的 W 一样：列出 2 + 2.49 + 1.5，后台只有第一段的 0.2
   expect(await usdAndBg($, W)).toEqual([6.19, 0.2])
 })
+
+test('顶部右边那格是本周期（每周额度这一轮，从重置时刻往前推 7 天），和走势图同一个周期；开始那天整天算；没有每周限额读数时退回近 7 天（用户 12-10）', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  const D = 86400000
+  const reset = NOW + 3.5 * D // 本周期从 NOW - 3.5 天开始
+  const c = 'cccccccc-0000-0000-0000-00000000000c'
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - 3_600_000, { output: 50_000 })))
+  // 5 天前：在近 7 天里，不在本周期里；2 天前：在本周期里
+  w.put('proj-b', `${c}.jsonl`, line(asst(c, 'c1', NOW - 5 * D, { output: 100_000 })) + line(asst(c, 'c2', NOW - 2 * D, { output: 150_000 })))
+  w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 30, resetsAt: new Date(reset).toISOString() }]
+  await start($, w)
+  await w.clock.advance(120_000)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  const week = amount((await ui.find({ key: 'week' }))?.text)
+  await ui.unmount()
+  const texts = all.map((x: any) => x.text)
+  expect(texts).toContain('本周期')
+  expect(texts).not.toContain('近 7 天')
+  expect(week).toBe(4) // $1 本对话 + $3 两天前；5 天前的 $2 不算
+})
