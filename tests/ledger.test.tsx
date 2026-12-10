@@ -25,7 +25,7 @@ const look = async ($: any, id: string) => {
   const ui = await $.ui.mount(PANE)
   await ui.press({ key: 'range-all' })
   let row = await ui.find({ key: `row-${id}` })
-  if (row && !String(row.text).includes('合计')) {
+  if (row && !String(row.text).includes('累计')) {
     await ui.press({ key: `toggle-${id}` })
     row = await ui.find({ key: `row-${id}` })
   }

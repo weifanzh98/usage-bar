@@ -167,7 +167,7 @@ test('有走势图时列表默认只列 6 个，当前对话排在后面也会�
     return {
       rows: toggles.length,
       last: String(toggles.at(-1)?.key),
-      hasCard: all.some((a: any) => a.type === 'Text' && String(a.text).startsWith('合计≈')),
+      hasCard: all.some((a: any) => a.type === 'Text' && String(a.text).startsWith('累计≈')),
       hasMore: all.some((a: any) => a.type === 'Button' && a.key === 'more'),
     }
   }

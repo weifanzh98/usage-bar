@@ -477,19 +477,19 @@ test('面板里展开一个对话：第一行右边是“合计 金额”（小�
     await ui.unmount()
     const json = JSON.stringify(row)
     // “合计 金额”是一段字，样式就在它附近
-    const at = json.lastIndexOf('合计≈')
+    const at = json.lastIndexOf('累计≈')
     const after = json.slice(at, at + 400)
     return { text: row?.text as string, isHeading: after.includes('"size":"heading"'), color: /"color":"(\w+)"/.exec(after)?.[1] }
   }
   const self = await total(SELF)
-  expect(self.text).toContain('▾ 跨天的对话≈$1.00proj合计≈$31.00')
+  expect(self.text).toContain('▾ 跨天的对话≈$1.00proj累计≈$31.00')
   // 合计的金额和“合计”两个字一样是小号字；没有每周限额时不上色
   expect(self.isHeading).toBe(false)
   expect(self.color).toBeUndefined()
 
   await press($, `toggle-${sid(1)}`)
   const other = await total(sid(1))
-  expect(other.text).toContain('▾ 只有今天≈$2.00proj合计≈$2.00')
+  expect(other.text).toContain('▾ 只有今天≈$2.00proj累计≈$2.00')
   expect(other.color).toBeUndefined()
 })
 

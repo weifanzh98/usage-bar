@@ -244,7 +244,7 @@ test('后台请求按引擎每次退出时的总账增量逐日记账', async ($
   expect((await paneRow($, A)).usd).toBe(2.5)
   const self = await paneRow($, SELF)
   expect(self.usd).toBe(1.5)
-  expect(self.text).toContain('合计≈$2.90')
+  expect(self.text).toContain('累计≈$2.90')
   expect(self.text).toContain('后台请求')
   // 今天：A 2.5 + K 2 + R 2.6 + Q 2.25 + F 1 + 本对话 1.5
   expect(self.today).toBe(11.85)
@@ -970,4 +970,24 @@ test('主管列出来了：它在侧栏里没归档的下属，这个范围里�
   await ui2.unmount()
   const t2 = all2.filter((x: any) => x.type === 'Button' && String(x.key).startsWith('toggle-')) as any[]
   expect(t2.find(x => String(x.text).endsWith('Claude任务管理')).props.dimColor).toBeFalsy()
+})
+
+test('有桌面版元数据时，文件夹按侧栏会话自己的工作目录，不跟着最近一条回复所在的子文件夹走（12-10 真实截图里分流中心写成了 cursor）', async ($, on) => {
+  const boss = 'dcdcdcdc-0000-0000-0000-00000000000d'
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put(
+    'proj-d',
+    `${boss}.jsonl`,
+    line(title(boss, '分流中心')) + line(asst(boss, 'd1', NOW - HOUR, OUT1, { cwd: 'C:/work/dispatch-center/cursor' })),
+  )
+  w.meta('s-dc', [boss], '', { cwd: 'C:/work/dispatch-center' })
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: `toggle-${boss}` })
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const texts = all.map((x: any) => x.text)
+  expect(texts).toContain('dispatch-center')
+  expect(texts).not.toContain('cursor')
 })

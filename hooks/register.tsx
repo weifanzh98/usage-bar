@@ -1419,6 +1419,8 @@ async function scan($: EngineInterface) {
       d.row.sid = hit.sid
       d.row.up = hit.up
       d.row.isArchived = hit.isArchived
+      // 文件夹按侧栏会话自己的工作目录，不跟着最近一条回复走（在子文件夹里干活时会变）
+      if (hit.cwd) d.row.folder = folderOf(hit.cwd)
       const other = bySid.get(hit.sid)
       if (!other) {
         bySid.set(hit.sid, d)
@@ -2153,7 +2155,10 @@ const tokenCol = (Box: any, Text: any, label: string, n: number) => (
   </Box>
 )
 
-// 展开后的详情：这个面板的重心是钱，第一行右边就是醒目的整场合计，
+// 桌面端小号字估宽：按正文的多少倍算（宁可估宽一点，多省掉占比，也不要折成两行）
+const SMALL_W = 0.92
+
+// 展开后的详情：这个面板的重心是钱，第一行右边就是醒目的整场累计，
 // 下面才是所在文件夹、token 和各“模型 · effort”份额。每行都控制在窄面板一行以内
 const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells: number, isTerminal: boolean, perPct: number | null) => {
   const parts = r.parts ?? []
@@ -2163,34 +2168,34 @@ const sessionDetail = (Box: any, Text: any, Svg: any, r: Row, now: number, cells
   const quota = perPct ? `周额度 ${fmtPct(r.usd.all / perPct)}%` : ''
   const quotaColor = perPct ? spendColor(r.usd.all, perPct) : undefined
   const amount = `≈${fmtUsd(r.usd.all)}`
-  // 第一行右边“合计金额”是小号字；文件夹放不下 4 格就不写
-  const folderRoom = cells - 1 - widthOf(`合计${amount}`, isTerminal) * (isTerminal ? 1 : 0.86)
-  // 份额那几行是小号字。终端里一个字符就是一格，量得准；桌面端的小号字比估宽用的正文字号窄，
-  // 实际放得下的比估出来的多，所以放宽一些，只在明显放不下时才动手
-  const small = (s: string) => widthOf(s, isTerminal) * (isTerminal ? 1 : 0.86)
-  const partRoom = cells * (isTerminal ? 1 : 1.12) - small('● ') - 1
+  // 第一行右边“累计金额”是小号字（整个会话从头到现在，和行上当前范围的金额区分开）；文件夹放不下 4 格就不写
+  const folderRoom = cells - 1 - widthOf(`累计${amount}`, isTerminal) * (isTerminal ? 1 : SMALL_W)
+  // 份额那几行是小号字。终端里一个字符就是一格，量得准；桌面端按正文的 SMALL_W 倍估，再多留一格：
+  // 以前估得偏乐观（0.86 倍、还放宽 12%），「Sonnet 5.5 · medium」那种行实际放不下、被挤成两行（12-10 真实截图）
+  const small = (s: string) => widthOf(s, isTerminal) * (isTerminal ? 1 : SMALL_W)
+  const partRoom = cells - small('● ') - (isTerminal ? 1 : 2)
   const partRow = (p: Share) => {
     const usd = fmtUsd(p.usd)
     const full = `${fmtPct((p.usd / total) * 100)}% · ${usd}`
     // 放不下时先省掉占比（上面的份额条已经画出来了），金额留着；还放不下才截短名字
     const figure = small(p.label) + small(full) <= partRoom ? full : usd
     const room = partRoom - small(figure)
-    const label = small(p.label) <= room ? p.label : clip(p.label, Math.max(4, room / (isTerminal ? 1 : 0.86)), isTerminal)
+    const label = small(p.label) <= room ? p.label : clip(p.label, Math.max(4, room / (isTerminal ? 1 : SMALL_W)), isTerminal)
     return { label, figure }
   }
   return (
     <Box flexDirection="column" borderStyle="round" paddingX={1} paddingY="sm" {...border}>
-      {/* 第一行：左边文件夹（加粗），右边小字“合计 金额”，金额和周额度同一套颜色 */}
+      {/* 第一行：左边文件夹（加粗），右边小字“累计 金额”，金额和周额度同一套颜色 */}
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
         <Text weight="semibold">{folderRoom >= 4 ? clip(r.folder, folderRoom, isTerminal) : ''}</Text>
-        {/* “合计金额”是一段字，紧挨着，颜色一起跟着周额度变 */}
+        {/* “累计金额”是一段字，紧挨着，颜色一起跟着周额度变 */}
         {quotaColor ? (
           <Text size="caption" weight="semibold" color={quotaColor} tabular>
-            {`合计${amount}`}
+            {`累计${amount}`}
           </Text>
         ) : (
           <Text dimColor size="caption" weight="semibold" tabular>
-            {`合计${amount}`}
+            {`累计${amount}`}
           </Text>
         )}
       </Box>

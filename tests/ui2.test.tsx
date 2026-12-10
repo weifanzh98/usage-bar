@@ -288,7 +288,7 @@ const cardWorld = (on: On, lastAt: number) => {
 /** 卡片里的两种行：第一行文件夹 + “整场合计 金额”；每个份额一行（名字 + 数字） */
 const card = async ($: any, surface: 'desktop' | 'terminal', bodyColumns: number) => {
   const all = await draw($, paneOn(surface, bodyColumns))
-  const at = all.findIndex(a => a.type === 'Text' && String(a.text).startsWith('合计≈'))
+  const at = all.findIndex(a => a.type === 'Text' && String(a.text).startsWith('累计≈'))
   return {
     folder: [all[at - 1]?.text, all[at]?.text] as string[],
     parts: all.filter(a => String(a.key).startsWith('part-')).map(p => (p.children as unknown[]).map(flat)),
@@ -313,10 +313,10 @@ test('终端里展开的详情：文件夹 + 整场合计那行和每个份额�
 
   // 30 格宽（卡片内 26 格）时具体画成什么
   const c = await card($, 'terminal', 30)
-  // “合计≈$1,421.84”占 14 格，文件夹名让到 10 格
-  expect(c.folder).toEqual(['my-awesome…', '合计≈$1,421.84'])
+  // “累计≈$1,421.84”占 14 格，文件夹名让到 10 格
+  expect(c.folder).toEqual(['my-awesome…', '累计≈$1,421.84'])
   // 窄到 20 格：文件夹放不下 4 格就不写
-  expect((await card($, 'terminal', 20)).folder).toEqual(['', '合计≈$1,421.84'])
+  expect((await card($, 'terminal', 20)).folder).toEqual(['', '累计≈$1,421.84'])
   expect(c.parts).toEqual([
     // 占比省掉了还放不下：名字也截短
     ['● Opus 5.5 · me…', '$1,234.56'],
@@ -328,21 +328,20 @@ test('终端里展开的详情：文件夹 + 整场合计那行和每个份额�
   ])
 })
 
-test('桌面端展开的详情：只有明显放不下的份额行才省掉占比、截短名字；文件夹名给“合计金额”让位', async ($, on) => {
+test('桌面端展开的详情：只有明显放不下的份额行才省掉占比、截短名字；文件夹名给“累计金额”让位', async ($, on) => {
   // 最后一条回复在半分钟前：右边写的是“刚刚”，比“25 分钟前”窄得多
   const w = cardWorld(on, NOW - 30_000)
   await start($, w)
   const c = await card($, 'desktop', 30)
   expect(c.parts).toEqual([
-    // 省掉占比还放不下：名字也截短
-    ['● Opus 5.5 · medium · fa…', '$1,234.56'],
-    // 省掉占比就放得下
-    ['● Opus 5.5 · high · fast', '$164.28'],
-    // 小号字比估的窄，这两行本来就放得下：原样
+    // 省掉占比还放不下：名字也截短（小号字按正文 0.92 倍估、再留一格，宁可多截一点也不折行）
+    ['● Opus 5.5 · medi…', '$1,234.56'],
+    ['● Opus 5.5 · high ·…', '$164.28'],
+    // 短的这两行放得下：原样
     ['● Opus 5.5 · low', '1% · $20.00'],
     ['● 后台请求', '<1% · $3.00'],
   ])
-  expect(c.folder).toEqual(['my-awesome-pr…', '合计≈$1,421.84'])
+  expect(c.folder).toEqual(['my-awesome-p…', '累计≈$1,421.84'])
   // 面板够宽就什么都不省
   expect((await card($, 'desktop', 60)).parts[0]).toEqual(['● Opus 5.5 · medium · fast', '87% · $1,234.56'])
 })
@@ -453,7 +452,7 @@ const tints = async ($: any, on: On, percents: number[], outputs: number[], kind
     own: tinted(bandAll, /^≈\$/),
     amounts: tinted(pane, /^≈\$/),
     texts: pane.filter((a: any) => a.type === 'Text').map((a: any) => a.text as string),
-    quota: pane.filter((a: any, i: number) => a.type === 'Text' && (String(a.text).startsWith('周额度') || String(a.text).startsWith('合计≈'))).map((a: any) => `${a.text} ${a.props?.color ?? a.color ?? ''}`.trim()),
+    quota: pane.filter((a: any, i: number) => a.type === 'Text' && (String(a.text).startsWith('周额度') || String(a.text).startsWith('累计≈'))).map((a: any) => `${a.text} ${a.props?.color ?? a.color ?? ''}`.trim()),
   }
 }
 // 没有每周限额（按 API 计费）时：限额低于 50% 绿、50%–80% 黄、80% 以上红；金额不到 $1 不上色、$1 起绿、$10 起黄、$50 起红
@@ -477,7 +476,7 @@ test('有每周限额时金额按占周额度多少分四档：不到 1% 白、1
   expect(v.amounts).toEqual(['≈$10.00 warning', '≈$7.50 warning', '≈$2.00 success'])
   expect(v.own).toEqual(['≈$10.00 warning'])
   // 展开的本对话：合计的金额和周额度 10% 同一套颜色：黄
-  expect(v.quota).toEqual(['合计≈$10.00 warning', '周额度 10% warning'])
+  expect(v.quota).toEqual(['累计≈$10.00 warning', '周额度 10% warning'])
   // 本周 20%、时间过了 98%：节奏很慢，绿
   expect(v.limits).toEqual(['20% success'])
 })
@@ -677,6 +676,6 @@ test('缩进的行展开详情：卡片宽度扣掉缩进，份额行按卡片�
   await start($, w)
   // 本对话缩进一层（桌面端一格半）：30 格的面板里，卡片按 28 格面板的宽度排（名字截得更短），不按 30 格
   const c = await card($, 'desktop', 30)
-  expect(c.folder).toEqual(['my-awesome…', '合计≈$1,421.84'])
-  expect(c.parts[0]).toEqual(['● Opus 5.5 · medium ·…', '$1,234.56'])
+  expect(c.folder).toEqual(['my-awesome…', '累计≈$1,421.84'])
+  expect(c.parts[0]).toEqual(['● Opus 5.5 · m…', '$1,234.56'])
 })
