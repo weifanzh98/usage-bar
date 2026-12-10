@@ -33,6 +33,8 @@ export type Row = {
   sid: string
   /** 侧栏里它嵌在哪个会话下面（那个会话的 sid）；顶层的是空的 */
   up: string
+  /** 桌面版里已归档（侧栏不列）；读不到元数据时是 false */
+  isArchived: boolean
 }
 export type Summary = {
   usd: Amounts

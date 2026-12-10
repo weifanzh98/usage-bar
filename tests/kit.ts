@@ -179,7 +179,7 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
         context: e?.breakdown ? { ...state.context, breakdown: { rawMaxTokens: raw, maxTokens: raw } } : state.context,
         rateLimits: state.rateLimits,
         ...(state.cost === undefined ? {} : { cost: { usd: state.cost } }),
-      },
+      } as never,
     }
   })
   on('session.surfaces', () => ({ value: state.surfaces as never }))

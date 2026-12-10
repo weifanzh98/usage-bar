@@ -69,7 +69,7 @@ const costA = atom({ plugin: 'usage-bar', key: 'costUsd' } as const, null as num
 const contextA = atom({ plugin: 'usage-bar', key: 'context' } as const, null as Context | null)
 const nowA = atom({ plugin: 'usage-bar', key: 'now' } as const, 0)
 // 字段变了就换 shape 标签，旧版本存下的值会被丢弃
-const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-7' })
+const rowsA = atom({ plugin: 'usage-bar', key: 'rows' } as const, [] as Row[], { shape: 'rows-8' })
 const summaryA = atom(
   { plugin: 'usage-bar', key: 'summary' } as const,
   { usd: zero(), tok: zero(), pending: 0, since: 0, failed: false, scannedAt: 0, base: 0, days: {} } as Summary,
@@ -225,6 +225,57 @@ const treeGroups = (list: Row[]) => {
     groups.push(g)
   }
   return groups
+}
+
+// 这个范围里有用量（当前对话总是算）
+const isSpent = (r: Row, range: Range) => r.usd[range] >= 0.005 || r.isSelf
+
+// 面板列表怎么排、哪些列出来、哪些折进「其余」、每行缩进几层。面板和核对用的是同一份
+const listLayout = (rows: Row[], view: View, folder: string | null, hasTrend: boolean) => {
+  const range = view.range
+  // 有用量的对话，加上它们在侧栏里没归档的下属（逐层往下）：主管列出来了，下属哪怕这个范围里没花钱也跟着列。
+  // 顶层的会话没花钱照旧不列（用户 12-10）
+  const active = new Set(rows.filter(r => isSpent(r, range)))
+  const bySid = new Map(rows.filter(r => r.sid).map(r => [r.sid, r] as const))
+  for (let grew = true, rounds = 0; grew && rounds < 8; rounds++) {
+    grew = false
+    for (const r of rows) {
+      if (active.has(r) || r.isArchived || !r.up) continue
+      const up = bySid.get(r.up)
+      if (up && active.has(up)) {
+        active.add(r)
+        grew = true
+      }
+    }
+  }
+  const bySort = (a: Row, b: Row) => (view.sort === 'cost' ? b.usd[range] - a.usd[range] : b.lastAt - a.lastAt)
+  // 按侧栏的嵌套排：子会话紧跟在它的主管下面，同级之间照常按金额或时间排
+  const picked = [...active].filter(r => folder === null || r.folder === folder)
+  const groups = treeGroups(picked.sort(bySort))
+  const list = groups.flat()
+  // 自动折叠：有走势图时默认只列 LIST_FOLDED 个顶层会话，保证最下面的走势图露在面板里。
+  // 只折顶层：主管列出来了，它的下属一律跟着列，金额再小也不折进「其余」（用户 12-10）
+  const fitCount = hasTrend ? LIST_FOLDED : groups.length
+  const cap = view.limit > 0 ? view.limit : fitCount
+  let shown = groups.slice(0, cap).flat()
+  let rest = groups.slice(cap).flat()
+  // 当前对话排在折叠区里时，把它换上来（占最后一个顶层的位置），它的详情卡照样默认展开。
+  // 它自己是主管就连下属一起换上来；它是下属（主管被折叠了）就单独顶格
+  const selfGroupAt = groups.findIndex((g, i) => i >= cap && g.some(r => r.isSelf))
+  if (selfGroupAt >= 0 && cap > 0) {
+    const g = groups[selfGroupAt]!
+    const up = g[0]!.isSelf ? g : g.filter(r => r.isSelf)
+    rest = [...groups.slice(cap - 1, cap).flat(), ...rest.filter(r => !up.includes(r))]
+    shown = [...groups.slice(0, cap - 1).flat(), ...up]
+  }
+  // 缩进几层：主管也列在上面时才缩进；主管不在这个范围里（或者被折叠了）就顶格单列
+  const depthOf = new Map<Row, number>()
+  const shownBySid = new Map(shown.filter(r => r.sid).map(r => [r.sid, r] as const))
+  for (const r of shown) {
+    const up = r.up ? shownBySid.get(r.up) : undefined
+    depthOf.set(r, up && up !== r && depthOf.has(up) ? depthOf.get(up)! + 1 : 0)
+  }
+  return { groups, list, shown, rest, depthOf, fitCount }
 }
 
 // 列表里同名的几个对话（不是同一串分叉，确实是不同的会话，比如每次单独启动的巡检）：名字后面加最短的区分。
@@ -683,11 +734,22 @@ let compactWin: { window: number; value: number | null; at: number } | null = nu
 // 读到的是：会话 id、嵌在谁下面（spawnedFrom；用户在侧栏把它移到顶层的，lineageDetached 为真，就算顶层）、
 // 用过的记录文件（cliSessionId 和以前的几个）。和桌面版 list_sessions 的 nestedUnder 对过，一致。
 // 文件没变（大小和修改时间一样）就不重新解析；格式是桌面版内部的，读不到就当没有层级，照旧平铺
-type MetaFile = { size: number; mtimeMs: number; sid: string; up: string; clis: string[] }
+type MetaFile = {
+  size: number
+  mtimeMs: number
+  sid: string
+  up: string
+  clis: string[]
+  title: string
+  cwd: string
+  isArchived: boolean
+  lastAt: number
+}
 const metaFiles = new Map<string, MetaFile>()
 let metaBases: string[] | undefined
 const sessionTree = async ($: EngineInterface) => {
-  const out = new Map<string, { sid: string; up: string }>()
+  const out = new Map<string, MetaFile>()
+  const sessions: MetaFile[] = []
   try {
     const dirsIn = async (dir: string) => {
       try {
@@ -726,6 +788,10 @@ const sessionTree = async ($: EngineInterface) => {
                 clis: [j.cliSessionId, j.lastAssistantCliSessionId, ...prior].filter(
                   (c): c is string => typeof c === 'string' && c !== '',
                 ),
+                title: typeof j.title === 'string' ? j.title : '',
+                cwd: typeof j.cwd === 'string' ? j.cwd : '',
+                isArchived: j.isArchived === true,
+                lastAt: isNum(j.lastActivityAt) ? j.lastActivityAt : 0,
               }
             } catch {
               continue // 正在被桌面版改写、半截的：下一轮再读
@@ -733,7 +799,8 @@ const sessionTree = async ($: EngineInterface) => {
             metaFiles.set(path, m)
           }
           if (!m.sid) continue
-          for (const c of m.clis) if (!out.has(c)) out.set(c, { sid: m.sid, up: m.up })
+          sessions.push(m)
+          for (const c of m.clis) if (!out.has(c)) out.set(c, m)
         }
       }
     }
@@ -741,7 +808,7 @@ const sessionTree = async ($: EngineInterface) => {
   } catch {
     // 读不到就没有层级
   }
-  return out
+  return { byCli: out, sessions }
 }
 const COMPACT_TTL = 5 * 60_000
 const compactWindowOf = async ($: EngineInterface, window: number): Promise<number | null> => {
@@ -1249,6 +1316,7 @@ async function scan($: EngineInterface) {
           startAt: dg.firstTs || dg.main.lastTs || dg.main.mtimeMs,
           sid: '',
           up: '',
+          isArchived: false,
         },
       })
     }
@@ -1327,10 +1395,11 @@ async function scan($: EngineInterface) {
     const bySid = new Map<string, Draft>()
     for (const d of [...drafts.values()]) {
       if (!drafts.has(d.dg.id)) continue
-      const hit = d.ids.map(id => tree.get(id)).find(h => h !== undefined)
+      const hit = d.ids.map(id => tree.byCli.get(id)).find(h => h !== undefined)
       if (!hit) continue
       d.row.sid = hit.sid
       d.row.up = hit.up
+      d.row.isArchived = hit.isArchived
       const other = bySid.get(hit.sid)
       if (!other) {
         bySid.set(hit.sid, d)
@@ -1358,11 +1427,35 @@ async function scan($: EngineInterface) {
       if (d.dg.isSide) d.row.title = `旁支：${d.row.title.replace(/^btw:\s*/i, '')}`
       rows.push(d.row)
     }
+    // 侧栏里有、却一条记录都读不到的下属（还没回复过，或者太久以前的）：补一行空的，主管列出来时它也要跟着列
+    for (const m of tree.sessions) {
+      if (!m.up || m.isArchived || bySid.has(m.sid)) continue
+      rows.push({
+        id: m.sid,
+        title: m.title || m.sid.slice(6, 14),
+        folder: folderOf(m.cwd),
+        lastAt: m.lastAt,
+        isSelf: false,
+        isGone: false,
+        input: 0,
+        cacheRead: 0,
+        output: 0,
+        usd: zero(),
+        parts: [],
+        sides: 0,
+        forks: 0,
+        startAt: m.lastAt,
+        sid: m.sid,
+        up: m.up,
+        isArchived: false,
+      })
+    }
     rows.sort((a, b) => b.lastAt - a.lastAt)
     const kept = rows.slice(0, ROWS_MAX)
-    // 当前对话再旧也要留在列表里
+    // 当前对话再旧也要留在列表里；侧栏里没归档的下属也留着（主管列出来时要跟着列）
     const mine = rows.find(r => r.isSelf)
     if (mine && !kept.includes(mine)) kept.push(mine)
+    for (const r of rows.slice(ROWS_MAX)) if (r.up && !r.isArchived && r !== mine) kept.push(r)
     await update($, rowsA, () => kept)
     await update($, summaryA, () => sum)
     scannedDay = today
@@ -2473,12 +2566,11 @@ export const register: Register = on => {
     const range = view.range
     const rangeLabel = RANGES.find(r => r[0] === range)?.[1] ?? ''
     // 这个时间范围里有用量的对话；当前对话总是列出
-    const active = rows.filter(r => r.usd[range] >= 0.005 || r.isSelf)
-    const bySort = (a: Row, b: Row) => (view.sort === 'cost' ? b.usd[range] - a.usd[range] : b.lastAt - a.lastAt)
+    const spent = rows.filter(r => isSpent(r, range))
 
     // 按文件夹汇总
     const folderMap = new Map<string, { count: number; usd: number; lastAt: number }>()
-    for (const r of active) {
+    for (const r of spent) {
       const f = folderMap.get(r.folder) ?? { count: 0, usd: 0, lastAt: 0 }
       f.count += 1
       f.usd += r.usd[range]
@@ -2492,34 +2584,9 @@ export const register: Register = on => {
     // 点进去的文件夹只在分组视图里作数：不分组时不管状态里留着什么，都列全部对话
     const folder = view.isGrouped ? view.folder : null
     const isFolderList = view.isGrouped && folder === null
-    // 按侧栏的嵌套排：子会话紧跟在它的主管下面，同级之间照常按金额或时间排
-    const groups = treeGroups((folder === null ? active : active.filter(r => r.folder === folder)).sort(bySort))
-    const list = groups.flat()
+    const { groups, list, shown, rest, depthOf, fitCount } = listLayout(rows, view, folder, Boolean(trend))
     const listSuffix = dupSuffixes(list)
-    const unlistedRows = folder === null ? sum.usd[range] - rows.reduce((n, r) => n + r.usd[range], 0) : 0
-    // 自动折叠：有走势图时默认只列 LIST_FOLDED 个顶层会话，保证最下面的走势图露在面板里。
-    // 只折顶层：主管列出来了，它的下属一律跟着列，金额再小也不折进「其余」（用户 12-10）
-    const fitCount = trend ? LIST_FOLDED : groups.length
-    const cap = view.limit > 0 ? view.limit : fitCount
-    let shown = groups.slice(0, cap).flat()
-    let rest = groups.slice(cap).flat()
-    // 当前对话排在折叠区里时，把它换上来（占最后一个顶层的位置），它的详情卡照样默认展开。
-    // 它自己是主管就连下属一起换上来；它是下属（主管被折叠了）就单独顶格
-    const selfGroupAt = groups.findIndex((g, i) => i >= cap && g.some(r => r.isSelf))
-    if (selfGroupAt >= 0 && cap > 0) {
-      const g = groups[selfGroupAt]!
-      const up = g[0]!.isSelf ? g : g.filter(r => r.isSelf)
-      rest = [...groups.slice(cap - 1, cap).flat(), ...rest.filter(r => !up.includes(r))]
-      shown = [...groups.slice(0, cap - 1).flat(), ...up]
-    }
     const restUsd = rest.reduce((n, r) => n + r.usd[range], 0)
-    // 缩进几层：主管也列在上面时才缩进；主管不在这个范围里（或者被折叠了）就顶格单列
-    const depthOf = new Map<Row, number>()
-    const shownBySid = new Map(shown.filter(r => r.sid).map(r => [r.sid, r] as const))
-    for (const r of shown) {
-      const up = r.up ? shownBySid.get(r.up) : undefined
-      depthOf.set(r, up && up !== r && depthOf.has(up) ? depthOf.get(up)! + 1 : 0)
-    }
     // 每层缩进一格半（终端两格），最多缩三层，窄面板里名字不会被挤没
     const indentOf = (r: Row) => Math.min(depthOf.get(r) ?? 0, 3) * (isTerminal ? 2 : 1.5)
     // 超出列表上限、只计入合计的更早对话；点进某个文件夹时不显示这一行
@@ -2701,7 +2768,10 @@ export const register: Register = on => {
               const tag = r.isGone ? ' · 已删除' : ''
               const arrow = isOpen ? '▾ ' : '▸ '
               const indent = indentOf(r)
-              const name = titleWith(r, roomFor(`≈${fmtUsd(r.usd[range])}`, `▸ ${tag}`) - indent, listSuffix, isTerminal) + tag
+              // 这个范围里没花钱、只因为主管列出来才跟着列的下属：整行暗色，金额写 —
+              const isIdle = !isSpent(r, range)
+              const amount = isIdle ? '—' : `≈${fmtUsd(r.usd[range])}`
+              const name = titleWith(r, roomFor(amount, `▸ ${tag}`) - indent, listSuffix, isTerminal) + tag
               return (
                 <Box key={`row-${r.id}`} flexDirection="column" gap="xs" paddingLeft={indent}>
                   <Box flexDirection="row" justifyContent="space-between" gap={1}>
@@ -2710,6 +2780,7 @@ export const register: Register = on => {
                       <Button
                         key={`toggle-${r.id}`}
                         plain
+                        dimColor={isIdle}
                         onPress={() =>
                           setView(v => ({
                             expanded: v.expanded === r.id || (v.expanded === 'self' && r.isSelf) ? null : r.id,
@@ -2721,9 +2792,15 @@ export const register: Register = on => {
                       </Button>
                     </Box>
                     <Box flexShrink={0}>
-                      <Text weight="semibold" tabular color={spendColor(r.usd[range], perPct)}>
-                        ≈{fmtUsd(r.usd[range])}
-                      </Text>
+                      {isIdle ? (
+                        <Text dimColor tabular>
+                          {amount}
+                        </Text>
+                      ) : (
+                        <Text weight="semibold" tabular color={spendColor(r.usd[range], perPct)}>
+                          {amount}
+                        </Text>
+                      )}
                     </Box>
                   </Box>
                   {isOpen

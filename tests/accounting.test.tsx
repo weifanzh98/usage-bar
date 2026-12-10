@@ -920,3 +920,54 @@ test('用户在侧栏把子会话移到了顶层（lineageDetached）：面板�
   expect(pad(moved)).toBe(0)
   expect(pad(under)).toBe(1.5)
 })
+
+test('主管列出来了：它在侧栏里没归档的下属，这个范围里没花钱也跟着列（整行暗色、金额写 —），逐层往下；归档的、没花钱的顶层会话不列（用户 12-10）', async ($, on) => {
+  const boss = 'a1a1a1a1-0000-0000-0000-000000000001'
+  const idle = 'a2a2a2a2-0000-0000-0000-000000000002'
+  const idleKid = 'a3a3a3a3-0000-0000-0000-000000000003'
+  const gone = 'a4a4a4a4-0000-0000-0000-000000000004'
+  const lone = 'a5a5a5a5-0000-0000-0000-000000000005'
+  const w = world(on, { now: NOW, self: SELF })
+  w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
+  w.put('proj-m', `${boss}.jsonl`, line(title(boss, '总管理')) + line(asst(boss, 'x1', NOW - HOUR, OUT1)))
+  // 昨天花过钱、今天没有
+  w.put('proj-m', `${idle}.jsonl`, line(title(idle, 'Claude任务管理')) + line(asst(idle, 'i1', NOW - 2 * DAY, OUT1)), NOW - 2 * DAY)
+  w.put('proj-m', `${idleKid}.jsonl`, line(title(idleKid, '再下一层')) + line(asst(idleKid, 'k1', NOW - 2 * DAY, OUT1)), NOW - 2 * DAY)
+  w.put('proj-m', `${gone}.jsonl`, line(title(gone, '归档了的')) + line(asst(gone, 'g1', NOW - 2 * DAY, OUT1)), NOW - 2 * DAY)
+  w.put('proj-m', `${lone}.jsonl`, line(title(lone, '没花钱的顶层')) + line(asst(lone, 'l1', NOW - 2 * DAY, OUT1)), NOW - 2 * DAY)
+  w.meta('s-boss', [boss])
+  w.meta('s-idle', [idle], 's-boss')
+  w.meta('s-idlekid', [idleKid], 's-idle')
+  w.meta('s-gone', [gone], 's-boss', { isArchived: true })
+  w.meta('s-lone', [lone])
+  // 侧栏里有、一条记录都没有的下属
+  w.meta('s-new', ['ffffffff-0000-0000-0000-00000000000f'], 's-boss', { title: '刚开的下属', cwd: 'C:/work/new' })
+  await start($, w)
+  const ui = await $.ui.mount(PANE)
+  const all = await ui.findAll({})
+  await ui.unmount()
+  const toggles = all.filter((x: any) => x.type === 'Button' && String(x.key).startsWith('toggle-')) as any[]
+  const names = toggles.map(x => x.text as string)
+  const pad = (id: string) => (all.find((x: any) => x.key === `row-${id}`) as any)?.props.paddingLeft ?? -1
+  expect(names.some(n => n.endsWith('Claude任务管理'))).toBe(true)
+  expect(names.some(n => n.endsWith('再下一层'))).toBe(true)
+  expect(names.some(n => n.endsWith('刚开的下属'))).toBe(true)
+  expect(names.some(n => n.endsWith('归档了的'))).toBe(false)
+  expect(names.some(n => n.endsWith('没花钱的顶层'))).toBe(false)
+  expect(pad(idle)).toBe(1.5)
+  expect(pad(idleKid)).toBe(3)
+  expect(pad('local_s-new')).toBe(1.5)
+  // 暗色、金额写 —；有花费的主管照常
+  expect(toggles.find(x => String(x.text).endsWith('Claude任务管理')).props.dimColor).toBe(true)
+  expect(toggles.find(x => String(x.text).endsWith('总管理')).props.dimColor).toBeFalsy()
+  expect(all.filter((x: any) => x.type === 'Text' && x.text === '—').length).toBe(3)
+  // 换到「全部」：昨天那几笔算进来，就照常写金额、不暗
+  const sw = await $.ui.mount(PANE)
+  await sw.press({ key: 'range-all' })
+  await sw.unmount()
+  const ui2 = await $.ui.mount(PANE)
+  const all2 = await ui2.findAll({})
+  await ui2.unmount()
+  const t2 = all2.filter((x: any) => x.type === 'Button' && String(x.key).startsWith('toggle-')) as any[]
+  expect(t2.find(x => String(x.text).endsWith('Claude任务管理')).props.dimColor).toBeFalsy()
+})
