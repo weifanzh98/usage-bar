@@ -1744,13 +1744,14 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     return true
   }
 
-  const c = data?.cursor
-  if (!failed('Cursor', c) && isNum(c?.usedPercent)) {
+  // 排列顺序（12-17 用户：OpenAI 跟 Cursor 调位置、AG 第三方跟 AG Gemini 调位置）：OpenAI、AG 第三方、AG Gemini、Cursor
+  const o = data?.openai
+  if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
     items.push({
-      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), used: c.usedPercent, reset: timeOf(c.resetsAt),
-      cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
-      // 按量计费已关（mode 为 disabled）：不能把 $0.00 写成看着像开着没花钱
-      payOff: c.payAsYouGo?.mode === 'disabled',
+      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), spent: o.spentUsd,
+      grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
+      start: dateOnly(o.periodStart, 0) ?? timeOf(o.periodStart),
+      expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
     })
   }
 
@@ -1770,7 +1771,7 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
       } else entry.short = used
       groups.set(group, entry)
     }
-    const names = [...groups.keys()].sort((x, y) => Number(y === 'gemini') - Number(x === 'gemini'))
+    const names = [...groups.keys()].sort((x, y) => Number(x === 'gemini') - Number(y === 'gemini'))
     for (const group of names) {
       const entry = groups.get(group)!
       if (entry.used === undefined) continue
@@ -1782,13 +1783,13 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     }
   }
 
-  const o = data?.openai
-  if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
+  const c = data?.cursor
+  if (!failed('Cursor', c) && isNum(c?.usedPercent)) {
     items.push({
-      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), spent: o.spentUsd,
-      grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
-      start: dateOnly(o.periodStart, 0) ?? timeOf(o.periodStart),
-      expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
+      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), used: c.usedPercent, reset: timeOf(c.resetsAt),
+      cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
+      // 按量计费已关（mode 为 disabled）：不能把 $0.00 写成看着像开着没花钱
+      payOff: c.payAsYouGo?.mode === 'disabled',
     })
   }
   return items

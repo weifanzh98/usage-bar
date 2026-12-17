@@ -90,16 +90,16 @@ test('样例的四项按顺序显示，标题用最早的读数，只有前三�
   expect(v.footnote).toBeUndefined()
   expect(v.byKey('external')).toBeUndefined()
   expect(v.byKey('pace')).toBeUndefined()
-  expect(v.names).toEqual(['Cursor', 'AG Gemini', 'AG 第三方', 'OpenAI'])
+  expect(v.names).toEqual(['OpenAI', 'AG 第三方', 'AG Gemini', 'Cursor'])
   // 没有 usage-bar-estimates.json 时，只有带 lagging 的 OpenAI 算估算，百分比带 ≈
-  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['74%', '9%', '49%', '≈97%'])
+  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['≈97%', '49%', '9%', '74%'])
   // 说明行只留最要紧的；14天3小时 到期、按量 $0.00、5 小时 0% / 20% 这些不显示，写在圆环的 alt 里
-  expect(v.lines).toEqual([['↻ 21天'], ['↻ 19小时', '14小时用满'], ['↻ 19小时'], ['剩 ≈$81']])
+  expect(v.lines).toEqual([['剩 ≈$81'], ['↻ 19小时'], ['↻ 19小时', '14小时用满'], ['↻ 21天']])
   expect(v.alts()).toEqual([
-    'Cursor，还剩 74%，21天3小时 后重置，按量 $0.00',
-    'Antigravity Gemini，还剩 9%，19小时02分 后重置，约 14小时43分 用满，5小时 剩 100%',
-    'Antigravity 第三方，还剩 49%，19小时02分 后重置，5小时 剩 80%',
     'OpenAI，还剩 ≈97%，剩约 $81.55，14天3小时 后到期',
+    'Antigravity 第三方，还剩 49%，19小时02分 后重置，5小时 剩 80%',
+    'Antigravity Gemini，还剩 9%，19小时02分 后重置，约 14小时43分 用满，5小时 剩 100%',
+    'Cursor，还剩 74%，21天3小时 后重置，按量 $0.00',
   ])
   expect(!!v.byKey('rule-rings')).toBe(true)
   expect(!!v.byKey('rule-external')).toBe(false)
@@ -110,19 +110,19 @@ test('样例的四项按顺序显示，标题用最早的读数，只有前三�
   expect(t.all.some(a => a.type === 'Text' && /^─+$/.test(a.text ?? ''))).toBe(true)
   expect(!!t.byKey('rings')).toBe(false)
   for (const i of [0, 1, 2, 3]) {
-    expect(v.meter(i).props.source.includes('#BBB')).toBe(i < 3)
-    expect(t.byKey(`external-${i}`).text.includes('┃')).toBe(i < 3)
+    expect(v.meter(i).props.source.includes('#BBB')).toBe(i > 0)
+    expect(t.byKey(`external-${i}`).text.includes('┃')).toBe(i > 0)
   }
-  // 终端的样子没变
+  // 终端照旧横排，顺序和圆环一样（12-17 用户调过：OpenAI、AG 第三方、AG Gemini、Cursor）
   expect(t.heads).toEqual([
-    ['Cursor', '74%'], ['Antigravity Gemini', '9%'], ['Antigravity 第三方', '49%'], ['OpenAI', '≈97%'],
+    ['OpenAI', '≈97%'], ['Antigravity 第三方', '49%'], ['Antigravity Gemini', '9%'], ['Cursor', '74%'],
   ])
   expect(t.notes).toEqual([
-    '21天3小时 后重置 · 按量 $0.00',
+    '剩约 $81.55 · 14天3小时 后到期',
+    '19小时02分 后重置 · 5小时 剩 80%',
     '19小时02分 后重置 · 约 14小时43分 用满',
     '5小时 剩 100%',
-    '19小时02分 后重置 · 5小时 剩 80%',
-    '剩约 $81.55 · 14天3小时 后到期',
+    '21天3小时 后重置 · 按量 $0.00',
   ])
   expect((await look($, 'desktop', 30, 'widget')).has('外部工具')).toBe(false)
 })
@@ -131,9 +131,9 @@ test('错误只占一行，不回显错误内容；没额度时只报已花金�
   const w = setup(on, { cursor: { ...sample.cursor, error: '不可公开' }, openai: { spentUsd: 4 } })
   await start($, w)
   const v = await look($)
-  expect(v.names).toEqual(['Cursor', 'OpenAI'])
-  expect(v.lines).toEqual([['读不到'], ['已花 $4']])
-  expect(v.alts()).toEqual(['Cursor', 'OpenAI，已花 $4.00'])
+  expect(v.names).toEqual(['OpenAI', 'Cursor'])
+  expect(v.lines).toEqual([['已花 $4'], ['读不到']])
+  expect(v.alts()).toEqual(['OpenAI，已花 $4.00', 'Cursor'])
   expect(v.has('不可公开')).toBe(false)
   // 两个圆环都是空的：没有弧、没有百分比
   for (const i of [0, 1]) {
@@ -141,11 +141,11 @@ test('错误只占一行，不回显错误内容；没额度时只报已花金�
     expect(v.ringText(i)).toBe('')
   }
   const t = await look($, 'terminal')
-  expect(t.heads).toEqual([['Cursor', '读不到'], ['OpenAI']])
+  expect(t.heads).toEqual([['OpenAI'], ['Cursor', '读不到']])
   expect(t.notes).toEqual(['已花 $4.00'])
 })
 
-test('有按量费才写上限，旧读数和按量费变黄；未知组排在 Gemini 后面', async ($, on) => {
+test('有按量费才写上限，旧读数和按量费变黄；未知组排在 Gemini 前面（Gemini 挨着 Cursor 排最后）', async ($, on) => {
   const w = setup(on, {
     cursor: { ...sample.cursor, payAsYouGo: { usedCents: 125, limitCents: 20000 } },
     antigravity: {
@@ -156,12 +156,12 @@ test('有按量费才写上限，旧读数和按量费变黄；未知组排在 G
   })
   await start($, w)
   const v = await look($)
-  expect(v.names).toEqual(['Cursor', 'AG Gemini', 'AG other'])
-  expect([0, 1, 2].map(i => v.ringText(i))).toEqual(['74%', '9%', '60%'])
-  expect(v.lines).toEqual([['↻ 21天', '按量 $2'], ['↻ 19小时', '14小时用满'], []])
-  expect(v.alts()[0]).toBe('Cursor，还剩 74%，21天3小时 后重置，按量 $1.25 / $200.00')
+  expect(v.names).toEqual(['AG other', 'AG Gemini', 'Cursor'])
+  expect([0, 1, 2].map(i => v.ringText(i))).toEqual(['60%', '9%', '74%'])
+  expect(v.lines).toEqual([[], ['↻ 19小时', '14小时用满'], ['↻ 21天', '按量 $2']])
+  expect(v.alts()[2]).toBe('Cursor，还剩 74%，21天3小时 后重置，按量 $1.25 / $200.00')
   expect(v.alts()[1]).toBe('Antigravity Gemini，还剩 9%，19小时02分 后重置，约 14小时43分 用满')
-  expect(v.alts()[2]).toBe('Antigravity other，还剩 60%')
+  expect(v.alts()[0]).toBe('Antigravity other，还剩 60%')
   // 读数是 1 天前的：网格下面的提示用 warning 色（不是暗色）；按量费（$1.25 向上取整成 $2）也是 warning
   expect(flat(v.footnote)).toBe('外部工具读数 1 天前')
   expect(v.footnote.props.color).toBe('warning')
@@ -202,10 +202,10 @@ test('月末回推到上月最后一天，窗口前七分之一不预测；周�
   await start($, w)
   const v = await look($)
   // 月末回推：窗口起点是 2 月 28 日，3 月 4 日只过了 13%，不预测；圆环上不写时间进度，只在 alt 里写重置时间
-  expect(v.alts()[0]).toBe('Cursor，还剩 50%，27天0小时 后重置')
-  expect(v.lines[0]).toEqual(['↻ 27天'])
+  expect(v.alts()[2]).toBe('Cursor，还剩 50%，27天0小时 后重置')
+  expect(v.lines[2]).toEqual(['↻ 27天'])
   // 圆环（和圈里的百分比）按周用量 / 节奏上色；5 小时窗口的行按绝对值上色
-  expect([0, 1, 2].map(i => v.tone(i))).toEqual(['warning', 'error', 'error'])
+  expect([0, 1, 2].map(i => v.tone(i))).toEqual(['error', 'error', 'warning'])
   expect(v.lines[1]).toEqual(['↻ 3天', '2天用满', '5h 剩 20%'])
   expect(v.texts('20%').map(a => a.props.color)).toEqual(['error'])
 })
@@ -313,8 +313,8 @@ test('desktop 的说明行：三天内到期另起一行，按量费和 5 小时
   const w = setup(on, busy)
   await start($, w)
   const v = await look($)
-  expect(v.names).toEqual(['Cursor', 'AG Gemini', 'AG 第三方', 'OpenAI'])
-  expect(v.lines).toEqual([['↻ 21天', '按量 $2'], ['↻ 19小时', '14小时用满', '5h 剩 10%'], ['↻ 19小时', '5h 剩 5%'], ['剩 ≈$81', '1天 到期']])
+  expect(v.names).toEqual(['OpenAI', 'AG 第三方', 'AG Gemini', 'Cursor'])
+  expect(v.lines).toEqual([['剩 ≈$81', '1天 到期'], ['↻ 19小时', '5h 剩 5%'], ['↻ 19小时', '14小时用满', '5h 剩 10%'], ['↻ 21天', '按量 $2']])
   expect(v.texts('$2')[0].props.color).toBe('warning')
   expect(v.texts('1天')[0].props.color).toBe('warning')
   expect(v.texts('10%').map(a => a.props.color)).toEqual(['error'])
@@ -351,15 +351,15 @@ test('usage-bar-estimates.json 定哪些算估算：标了的百分比和金额�
   w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 30, resetsAt: new Date(NOW + 3 * 86400000).toISOString() }]
   await start($, w)
   const v = await look($)
-  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['≈74%', '9%', '49%', '97%'])
+  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['97%', '49%', '9%', '≈74%'])
   // OpenAI 没标估算：即使 JSON 里 lagging 为真，也不带 ≈
-  expect(v.lines[3]).toEqual(['剩 $81'])
+  expect(v.lines[0]).toEqual(['剩 $81'])
   const week = v.byKey('pace-seven_day')
   const ring = week?.children.find((c: any) => c.type === 'Svg')
   expect(/<text[^>]*>([^<]*)<\/text>/.exec(ring?.props.source ?? '')?.[1]).toBe('≈70%')
   const t = await look($, 'terminal')
-  expect(t.heads[0]).toEqual(['Cursor', '≈74%'])
-  expect(t.heads[3]).toEqual(['OpenAI', '97%'])
+  expect(t.heads[3]).toEqual(['Cursor', '≈74%'])
+  expect(t.heads[0]).toEqual(['OpenAI', '97%'])
   expect(t.has('≈70%')).toBe(true)
 })
 
