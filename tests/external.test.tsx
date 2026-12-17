@@ -362,3 +362,103 @@ test('usage-bar-estimates.json 定哪些算估算：标了的百分比和金额�
   expect(t.heads[3]).toEqual(['OpenAI', '97%'])
   expect(t.has('≈70%')).toBe(true)
 })
+
+// OpenAI 赠额有起点（periodStart）和到期日时，和别的窗口一样看节奏、做预测
+// 起点 12-07 00:00Z，到期 12-31 23:59:59Z，现在 12-17 20:21Z：时间过了约 43%
+const PERIOD = { grantUsd: 84, periodStart: '2026-12-07T00:00:00Z', grantExpires: '2026-12-31T23:59:59Z' }
+const day = 86400_000
+const elapsedOf = () => (NOW - Date.parse(PERIOD.periodStart)) / (Date.parse(PERIOD.grantExpires) - Date.parse(PERIOD.periodStart))
+
+test('OpenAI 有 periodStart：会提前用完的变红、有时间刻度、圆环下多一行用满，终端说明和悬停提示夹在剩余和到期之间', async ($, on) => {
+  const spent = 60 // 已用 71%，时间才过 43%：按这个速度约 15.2 天（从起点算）就用完，早于到期
+  const w = setup(on, { openai: { ...PERIOD, spentUsd: spent } })
+  await start($, w)
+  const v = await look($)
+  const fullAt = Date.parse(PERIOD.periodStart) + (NOW - Date.parse(PERIOD.periodStart)) * 84 / spent
+  expect(fullAt).toBeLessThan(Date.parse(PERIOD.grantExpires))
+  const left = fullAt - NOW // 约 4.3 天
+  expect(left).toBeGreaterThan(4 * day)
+  expect(left).toBeLessThan(5 * day)
+  expect(v.tone(0)).toBe('error')
+  expect(v.meter(0).props.source.includes('#BBB')).toBe(true)
+  expect(v.lines).toEqual([['剩 $24', '4天用满']])
+  expect(v.alts()[0]).toBe('OpenAI，还剩 29%，剩 $24.00，约 4天8小时 用满，14天3小时 后到期')
+  const t = await look($, 'terminal')
+  // 终端宽 44 格，三段放不下一行，在分隔点换行
+  expect(t.notes).toEqual(['剩 $24.00 · 约 4天8小时 用满', '14天3小时 后到期'])
+  expect(t.byKey('external-0').text.includes('┃')).toBe(true)
+})
+
+test('OpenAI 有 periodStart：不会用完的是绿色、有刻度、没有用满那一行；三天内到期那行仍放最后', async ($, on) => {
+  const w = setup(on, { openai: { ...PERIOD, spentUsd: 20 } })
+  await start($, w)
+  const v = await look($)
+  expect(elapsedOf()).toBeGreaterThan(0.4)
+  expect(v.tone(0)).toBe('success')
+  expect(v.meter(0).props.source.includes('#BBB')).toBe(true)
+  expect(v.lines).toEqual([['剩 $64']])
+  expect(v.alts()[0]?.includes('用满')).toBe(false)
+})
+
+test('OpenAI 有 periodStart 又三天内到期：用满一行在前，到期那行仍放最后', async ($, on) => {
+  const w2 = setup(on, { openai: { grantUsd: 84, spentUsd: 80, periodStart: '2026-12-10T00:00:00Z', grantExpires: '2026-12-19T12:00:00Z' } })
+  await start($, w2)
+  const v2 = await look($)
+  expect(v2.lines[0]?.length).toBe(3)
+  expect(v2.lines[0]?.[1]?.endsWith('用满')).toBe(true)
+  expect(v2.lines[0]?.[2]).toBe('1天 到期')
+})
+
+test('OpenAI 的 periodStart 只写日期：取那天本地时间 0 点，和写成本地 00:00:00 一致，不是次日 0 点', async ($, on) => {
+  const doc = (periodStart: string) => ({ openai: { spentUsd: 60, grantUsd: 84, periodStart, grantExpires: '2026-12-31T23:59:59Z' } })
+  const w = setup(on, doc('2026-12-07'))
+  await start($, w)
+  const dateOnly = (await look($)).alts()
+  expect(dateOnly[0]?.includes('用满')).toBe(true)
+  w.putAbsolute(FILE, JSON.stringify(doc('2026-12-07T00:00:00'))) // 不带 Z：按本地时区解析
+  await w.clock.advance(60_000)
+  expect((await look($)).alts()).toEqual(dateOnly)
+  w.putAbsolute(FILE, JSON.stringify(doc('2026-12-08T00:00:00')))
+  await w.clock.advance(60_000)
+  expect((await look($)).alts()).not.toEqual(dateOnly)
+})
+
+for (const extra of [{}, { periodStart: 'x' }, { periodStart: '2027-01-05' }]) {
+test(`OpenAI 缺 periodStart（${JSON.stringify(extra)}，或起点不早于到期日）：和以前一样，按绝对值上色、没有刻度、不预测`, async ($, on) => {
+  {
+    const w = setup(on, { openai: { grantUsd: 84, spentUsd: 60, grantExpires: '2026-12-31T23:59:59Z', ...extra } })
+    await start($, w)
+    const v = await look($)
+    // 已用 71% 只到 limitColor 的警告档，不会因为节奏变红
+    expect(v.tone(0)).toBe('warning')
+    expect(v.meter(0).props.source.includes('#BBB')).toBe(false)
+    expect(v.lines).toEqual([['剩 $24']])
+    expect((await look($, 'terminal')).byKey('external-0').text.includes('┃')).toBe(false)
+  }
+})
+}
+
+const pay = (payAsYouGo: unknown) => ({ cursor: { ...sample.cursor, payAsYouGo } })
+for (const [payAsYouGo, note, lines] of [
+    [{ mode: 'disabled', usedCents: 0, limitCents: null }, '21天3小时 后重置 · 按量 已关', ['↻ 21天']],
+    [{ mode: 'disabled', usedCents: 250, limitCents: null }, '21天3小时 后重置 · 按量 $2.50（已关）', ['↻ 21天', '按量 $3']],
+    [{ usedCents: 0, limitCents: null }, '21天3小时 后重置 · 按量 $0.00', ['↻ 21天']],
+    [{ usedCents: 125, limitCents: 20000 }, '21天3小时 后重置 · 按量 $1.25 / $200.00', ['↻ 21天', '按量 $2']],
+    [{ mode: 'enabled', usedCents: 0, limitCents: 20000 }, '21天3小时 后重置 · 按量 $0.00', ['↻ 21天']],
+  ] as const) {
+test(`cursor 按量计费 ${JSON.stringify(payAsYouGo)}：带 mode、limitCents 为 null 不出错；已关写「已关」，关之前花过的写金额加（已关）；老格式不变`, async ($, on) => {
+    const w = setup(on, pay(payAsYouGo))
+    await start($, w)
+    const v = await look($)
+    expect(v.names).toEqual(['Cursor'])
+    expect(v.lines).toEqual([lines])
+    expect(v.alts()[0]).toBe(`Cursor，还剩 74%，${note.replace(' · ', '，')}`)
+    expect((await look($, 'terminal')).notes).toEqual([note])
+})
+}
+
+test('cursor 关了按量但关之前花过：圆环下「按量 $N」仍是黄字', async ($, on) => {
+  const w = setup(on, pay({ mode: 'disabled', usedCents: 250, limitCents: null }))
+  await start($, w)
+  expect((await look($)).texts('$3')[0].props.color).toBe('warning')
+})

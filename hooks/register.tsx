@@ -81,7 +81,7 @@ const viewA = atom(
   // limit 的含义改过（0 = 自动折叠）：换标签，丢掉旧版本存下的 limit
   { shape: 'view-3' },
 )
-const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-2' })
+const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-3' })
 // Claude 的限额百分比算不算估算（usage-bar-estimates.json 的 claude-limits）
 const claudeEstA = atom({ plugin: 'usage-bar', key: 'claudeEstimate' } as const, false)
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
@@ -1733,9 +1733,10 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
   const numberOf = (v: unknown) => isNum(v) ? v : null
   const timeOf = (v: unknown) => typeof v === 'string' ? numberOf(Date.parse(v)) : null
   // 只写了日期的到期日（2026-12-31）算到那天本地时间结束，不按零点少算一天
-  const dateOnly = (v: unknown) => {
+  // 起点（periodStart）取那天 0 点：offset 传 0；到期日传 1（次日 0 点）
+  const dateOnly = (v: unknown, offset = 1) => {
     const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null
-    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1).getTime() : null
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + offset).getTime() : null
   }
   const failed = (name: string, value: any) => {
     if (typeof value?.error !== 'string') return false
@@ -1748,6 +1749,8 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     items.push({
       kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), used: c.usedPercent, reset: timeOf(c.resetsAt),
       cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
+      // 按量计费已关（mode 为 disabled）：不能把 $0.00 写成看着像开着没花钱
+      payOff: c.payAsYouGo?.mode === 'disabled',
     })
   }
 
@@ -1784,6 +1787,7 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     items.push({
       kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), spent: o.spentUsd,
       grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
+      start: dateOnly(o.periodStart, 0) ?? timeOf(o.periodStart),
       expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
     })
   }
@@ -2223,14 +2227,23 @@ const externalFacts = (item: ExternalItem, now: number) => {
       short.push([{ text: '已花 ' }, boldPart(`$${Math.ceil(item.spent)}`)])
     } else {
       const pct = (item.spent / item.grant) * 100
+      // 有起点和到期日就和别的窗口一样看节奏、做预测；缺一样保持按绝对值上色、不预测
+      const pace = isNum(pct) && item.start !== null && item.expires !== null && item.start < item.expires
+        ? windowPace(pct, item.start, item.expires, now) : null
       if (isNum(pct)) {
         used = pct
-        color = limitColor(used)
+        if (pace) elapsed = pace.elapsed
+        color = pace ? paceColor(used, elapsed, pace.projected) : limitColor(used)
       }
       const left = Math.max(0, item.grant - item.spent)
       notes.push([{ text: item.estimate ? '剩约 ' : '剩 ' }, boldPart(fmtUsd(left))])
       // 算估算时带 ≈
       short.push([{ text: '剩 ' }, boldPart(`${item.estimate ? '≈' : ''}$${Math.floor(left)}`)])
+      // 照现在的速度赠额到期前会花完：写多久用满（圆环下不留空格，和别的格一样）
+      if (pace && pace.fullAt > 0) {
+        notes.push([{ text: '约 ' }, boldPart(fmtLeftZh(pace.fullAt - now)), { text: ' 用满' }])
+        short.push([boldPart(leftShort(pace.fullAt - now)), { text: '用满' }])
+      }
       if (item.expires !== null) {
         notes.push([boldPart(fmtLeftZh(item.expires - now)), { text: ' 后到期' }])
         // 三天内到期才在圆环下另起一行提醒
@@ -2255,7 +2268,9 @@ const externalFacts = (item: ExternalItem, now: number) => {
     } else color = limitColor(used)
     if (item.kind === 'cursor' && item.cents !== null) {
       const pay = [{ text: '按量 ' }, boldPart(fmtUsd(item.cents / 100), item.cents > 0 ? 'warning' : undefined)]
-      notes.push(item.cents > 0 && item.limit !== null ? [...pay, { text: ` / ${fmtUsd(item.limit / 100)}` }] : pay)
+      // 已关：没花过只写「已关」；关之前花过的写金额加（已关），不再带上限
+      if (item.payOff) notes.push(item.cents > 0 ? [...pay, { text: '（已关）' }] : [{ text: '按量 已关' }])
+      else notes.push(item.cents > 0 && item.limit !== null ? [...pay, { text: ` / ${fmtUsd(item.limit / 100)}` }] : pay)
       // 圆环下只在开始花钱时写
       if (item.cents > 0) short.push([{ text: '按量 ' }, boldPart(`$${Math.ceil(item.cents / 100)}`, 'warning')])
     }

@@ -2,9 +2,9 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 /** estimate：这个数算估算，界面上带 ≈（哪些算，由 usage-bar-estimates.json 定） */
 export type ExternalItem = { name: string; readAt: number | null; estimate: boolean } & (
   | { kind: 'error' }
-  | { kind: 'cursor'; used: number; reset: number | null; cents: number | null; limit: number | null }
+  | { kind: 'cursor'; used: number; reset: number | null; cents: number | null; limit: number | null; payOff: boolean }
   | { kind: 'antigravity'; used: number; reset: number | null; short: number | null }
-  | { kind: 'openai'; spent: number; grant: number | null; expires: number | null; lagging: boolean }
+  | { kind: 'openai'; spent: number; grant: number | null; start: number | null; expires: number | null; lagging: boolean }
 )
 export type Tokens = { input: number; output: number }
 /** 本对话的上下文：最近一次回复的输入侧（未缓存 + 写缓存 + 读缓存）占模型上下文窗口多少，引擎给的 */
