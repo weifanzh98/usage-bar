@@ -91,14 +91,15 @@ test('样例的四项按顺序显示，标题用最早的读数，只有前三�
   expect(v.byKey('external')).toBeUndefined()
   expect(v.byKey('pace')).toBeUndefined()
   expect(v.names).toEqual(['Cursor', 'AG Gemini', 'AG 第三方', 'OpenAI'])
-  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['26%', '91%', '51%', '3%'])
+  // 没有 usage-bar-estimates.json 时，只有带 lagging 的 OpenAI 算估算，百分比带 ≈
+  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['26%', '91%', '51%', '≈3%'])
   // 说明行只留最要紧的；14天3小时 到期、按量 $0.00、5 小时 0% / 20% 这些不显示，写在圆环的 alt 里
   expect(v.lines).toEqual([['↻ 21天'], ['↻ 19小时'], ['↻ 19小时'], ['剩 ≈$81']])
   expect(v.alts()).toEqual([
     'Cursor，已用 26%，21天3小时 后重置，按量 $0.00',
     'Antigravity Gemini，已用 91%，19小时02分 后重置，5小时 0%',
     'Antigravity 第三方，已用 51%，19小时02分 后重置，5小时 20%',
-    'OpenAI，已用 3%，剩约 $81.55，14天3小时 后到期',
+    'OpenAI，已用 ≈3%，剩约 $81.55，14天3小时 后到期',
   ])
   expect(!!v.byKey('rule-rings')).toBe(true)
   expect(!!v.byKey('rule-external')).toBe(false)
@@ -114,7 +115,7 @@ test('样例的四项按顺序显示，标题用最早的读数，只有前三�
   }
   // 终端的样子没变
   expect(t.heads).toEqual([
-    ['Cursor', '26%'], ['Antigravity Gemini', '91%'], ['Antigravity 第三方', '51%'], ['OpenAI', '3%'],
+    ['Cursor', '26%'], ['Antigravity Gemini', '91%'], ['Antigravity 第三方', '51%'], ['OpenAI', '≈3%'],
   ])
   expect(t.notes).toEqual([
     '21天3小时 后重置 · 按量 $0.00',
@@ -340,4 +341,23 @@ test('terminal 的外部工具每行都在面板内，名字给百分比让位',
     }
   }
   expect(over).toEqual([])
+})
+
+test('usage-bar-estimates.json 定哪些算估算：标了的百分比和金额带 ≈，没标的不带；claude-limits 管本周这些窗口（圆环、终端横条、输入框上方那一行）', async ($, on) => {
+  const w = setup(on, sample)
+  w.putAbsolute(FILE.replace('usage-bar-external.json', 'usage-bar-estimates.json'),
+    JSON.stringify({ 'claude-limits': true, cursor: true, antigravity: false, openai: false }))
+  w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 30, resetsAt: new Date(NOW + 3 * 86400000).toISOString() }]
+  await start($, w)
+  const v = await look($)
+  expect([0, 1, 2, 3].map(i => v.ringText(i))).toEqual(['≈26%', '91%', '51%', '3%'])
+  // OpenAI 没标估算：即使 JSON 里 lagging 为真，也不带 ≈
+  expect(v.lines[3]).toEqual(['剩 $81'])
+  const week = v.byKey('pace-seven_day')
+  const ring = week?.children.find((c: any) => c.type === 'Svg')
+  expect(/<text[^>]*>([^<]*)<\/text>/.exec(ring?.props.source ?? '')?.[1]).toBe('≈30%')
+  const t = await look($, 'terminal')
+  expect(t.heads[0]).toEqual(['Cursor', '≈26%'])
+  expect(t.heads[3]).toEqual(['OpenAI', '3%'])
+  expect(t.has('≈30%')).toBe(true)
 })

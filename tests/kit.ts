@@ -143,9 +143,9 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
   on('fs.exists', (_, e) => ({ value: [...files.keys()].some(p => p === norm(e.path) || p.startsWith(norm(e.path) + '/')) }))
   on('fs.read', async (_, e) => {
     const p = norm(e.path)
-    // 外部工具文件（~/.claude/usage-bar-external.json）和对话记录的读取无关：不记进 reads，也不计入读取次数
-    if (p === `${ROOT.slice(0, ROOT.lastIndexOf('/'))}/usage-bar-external.json`) {
-      externalReads.count++
+    // 外部工具和估算标记两个文件（~/.claude/usage-bar-external.json、usage-bar-estimates.json）和对话记录的读取无关：不记进 reads，也不计入读取次数
+    if (['usage-bar-external.json', 'usage-bar-estimates.json'].some(f => p === `${ROOT.slice(0, ROOT.lastIndexOf('/'))}/${f}`)) {
+      if (p.endsWith('/usage-bar-external.json')) externalReads.count++
       const b = files.get(p)
       if (!b) throw new Error(`ENOENT: ${p}`)
       return { value: dec.decode(b) }

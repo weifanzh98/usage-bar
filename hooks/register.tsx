@@ -81,7 +81,9 @@ const viewA = atom(
   // limit 的含义改过（0 = 自动折叠）：换标签，丢掉旧版本存下的 limit
   { shape: 'view-3' },
 )
-const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-1' })
+const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-2' })
+// Claude 的限额百分比算不算估算（usage-bar-estimates.json 的 claude-limits）
+const claudeEstA = atom({ plugin: 'usage-bar', key: 'claudeEstimate' } as const, false)
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
 
 // ───────── 格式化 ─────────
@@ -140,6 +142,8 @@ const fmtUsd = (usd: number) => {
   return `$${grouped}.${cents}`
 }
 const fmtPct = (p: number) => (p > 0 && p < 1 ? '<1' : `${Math.round(p)}`)
+// 带 % 的百分比；算估算的前面加 ≈（和金额的 ≈ 一个意思）
+const pctText = (p: number, isEstimate = false) => `${isEstimate ? '≈' : ''}${fmtPct(p)}%`
 
 const fmtLeft = (resetsAt: string | undefined, now: number) => {
   if (!resetsAt) return ''
@@ -1720,7 +1724,9 @@ async function noteLimits($: EngineInterface, list: unknown) {
 }
 
 // 只保留面板要用的读数，错误详情不进状态
-const externalItems = (data: any): ExternalItem[] => {
+// est：usage-bar-estimates.json 的内容；没有这个文件时只有带 lagging 的 OpenAI 算估算
+const externalItems = (data: any, est: any = null): ExternalItem[] => {
+  const isEst = (key: string, fallback = false) => (typeof est?.[key] === 'boolean' ? (est[key] as boolean) : fallback)
   const items: ExternalItem[] = []
   const numberOf = (v: unknown) => isNum(v) ? v : null
   const timeOf = (v: unknown) => typeof v === 'string' ? numberOf(Date.parse(v)) : null
@@ -1731,14 +1737,14 @@ const externalItems = (data: any): ExternalItem[] => {
   }
   const failed = (name: string, value: any) => {
     if (typeof value?.error !== 'string') return false
-    items.push({ kind: 'error', name, readAt: timeOf(value.readAt) })
+    items.push({ kind: 'error', name, readAt: timeOf(value.readAt), estimate: false })
     return true
   }
 
   const c = data?.cursor
   if (!failed('Cursor', c) && isNum(c?.usedPercent)) {
     items.push({
-      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), used: c.usedPercent, reset: timeOf(c.resetsAt),
+      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), used: c.usedPercent, reset: timeOf(c.resetsAt),
       cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
     })
   }
@@ -1765,7 +1771,7 @@ const externalItems = (data: any): ExternalItem[] => {
       if (entry.used === undefined) continue
       const label = group === 'gemini' ? 'Gemini' : group === '3p' ? '第三方' : group
       items.push({
-        kind: 'antigravity', name: `Antigravity ${label}`, readAt: timeOf(a.readAt),
+        kind: 'antigravity', name: `Antigravity ${label}`, readAt: timeOf(a.readAt), estimate: isEst('antigravity'),
         used: entry.used, reset: entry.reset ?? null, short: entry.short ?? null,
       })
     }
@@ -1774,7 +1780,7 @@ const externalItems = (data: any): ExternalItem[] => {
   const o = data?.openai
   if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
     items.push({
-      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), spent: o.spentUsd,
+      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), spent: o.spentUsd,
       grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
       expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
     })
@@ -1784,17 +1790,26 @@ const externalItems = (data: any): ExternalItem[] => {
 
 async function refreshExternal($: EngineInterface) {
   let items: ExternalItem[] = []
+  let est: any = null
   try {
     // 首轮刷新早于扫描，切换对话也可能换目录
     const root = locateTranscript(String((await $.session.info()).transcriptPath ?? ''))?.[2]
     if (root && root.includes('/')) {
-      const path = root.slice(0, root.lastIndexOf('/')) + '/usage-bar-external.json'
-      items = externalItems(JSON.parse(await $.fs.read(path)))
+      const home = root.slice(0, root.lastIndexOf('/'))
+      // 哪些数算估算：Token 管理按校准结果写的小文件，没有就按默认
+      try {
+        est = JSON.parse(await $.fs.read(home + '/usage-bar-estimates.json'))
+      } catch {
+        est = null
+      }
+      items = externalItems(JSON.parse(await $.fs.read(home + '/usage-bar-external.json')), est)
     }
   } catch {
     // 文件可能刚好在重写，先撤掉旧读数
   }
   if (JSON.stringify(items) !== JSON.stringify(await read($, externalA))) await update($, externalA, () => items)
+  const claudeEst = est?.['claude-limits'] === true
+  if ((await read($, claudeEstA)) !== claudeEst) await update($, claudeEstA, () => claudeEst)
 }
 
 // ───────── 画图用的小零件 ─────────
@@ -2159,7 +2174,7 @@ const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip
     `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="#888" stroke-opacity="0.22" stroke-width="10"/>` +
     arc +
     tick +
-    `<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-size="28" font-weight="600" fill="${color}">${esc(label)}</text>` +
+    `<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-size="${label.length > 4 ? 22 : 28}" font-weight="600" fill="${color}">${esc(label)}</text>` +
     '</svg>'
   )
 }
@@ -2207,9 +2222,9 @@ const externalFacts = (item: ExternalItem, now: number) => {
         color = limitColor(used)
       }
       const left = Math.max(0, item.grant - item.spent)
-      notes.push([{ text: item.lagging ? '剩约 ' : '剩 ' }, boldPart(fmtUsd(left))])
-      // 花费可能滞后时带 ≈
-      short.push([{ text: '剩 ' }, boldPart(`${item.lagging ? '≈' : ''}$${Math.floor(left)}`)])
+      notes.push([{ text: item.estimate ? '剩约 ' : '剩 ' }, boldPart(fmtUsd(left))])
+      // 算估算时带 ≈
+      short.push([{ text: '剩 ' }, boldPart(`${item.estimate ? '≈' : ''}$${Math.floor(left)}`)])
       if (item.expires !== null) {
         notes.push([boldPart(fmtLeftZh(item.expires - now)), { text: ' 后到期' }])
         // 三天内到期才在圆环下另起一行提醒
@@ -2269,7 +2284,7 @@ const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, 
       else if (!fits(note) && note.length === 3) lines.push(note.slice(0, 2), note.slice(2))
       else lines.push(note)
     }
-    const right = item.kind === 'error' ? '读不到' : used === null ? '' : `${fmtPct(used)}%`
+    const right = item.kind === 'error' ? '读不到' : used === null ? '' : pctText(used, item.estimate)
     const room = body - 1 - cellsOf(right)
     return (
       <Box key={key} flexDirection="column" gap="xs">
@@ -2318,16 +2333,17 @@ type RingSpec = {
   color: string
   lines: NotePart[][]
   tip: string
+  estimate: boolean
 }
 
 // 每周窗口（本周、Fable）的圆环：圈下写多久重置，按现在的速度会用满时再写多久用满
-const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number): RingSpec => {
+const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number, estimate = false): RingSpec => {
   const name = trendName(l.kind)
-  if (!pace) return { key: `pace-${l.kind}`, name, used: null, elapsed: -1, color: 'success', lines: [[{ text: '已重置' }]], tip: `${name}，已重置` }
+  if (!pace) return { key: `pace-${l.kind}`, name, used: null, elapsed: -1, color: 'success', lines: [[{ text: '已重置' }]], tip: `${name}，已重置`, estimate }
   const color = paceColor(pace.used, pace.elapsed, pace.projected)
   const reset = l.resetsAt ? Date.parse(l.resetsAt) - now : NaN
   const lines: NotePart[][] = []
-  const tip = [name, `已用 ${fmtPct(pace.used)}%`]
+  const tip = [name, `已用 ${pctText(pace.used, estimate)}`]
   if (isNum(reset)) {
     lines.push([{ text: '↻ ' }, boldPart(leftShort(reset))])
     tip.push(`${fmtLeftZh(reset)} 后重置`)
@@ -2336,13 +2352,13 @@ const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number): Rin
     lines.push([boldPart(leftShort(pace.fullAt - now)), { text: ' 用满' }])
     tip.push(`约 ${fmtLeftZh(pace.fullAt - now)} 用满`)
   } else if (pace.projected !== null) tip.push(`按此速度重置时约 ${Math.round(pace.projected)}%`)
-  return { key: `pace-${l.kind}`, name, used: pace.used, elapsed: pace.elapsed, color, lines, tip: tip.join('，') }
+  return { key: `pace-${l.kind}`, name, used: pace.used, elapsed: pace.elapsed, color, lines, tip: tip.join('，'), estimate }
 }
 
 const externalRing = (item: ExternalItem, index: number, now: number): RingSpec => {
   const { used, elapsed, color, notes, short } = externalFacts(item, now)
   const isEmpty = item.kind === 'error' || used === null
-  const tip = [item.name, isEmpty ? '' : `已用 ${fmtPct(used!)}%`, ...notes.map(n => n.map(p => p.text).join(''))]
+  const tip = [item.name, isEmpty ? '' : `已用 ${pctText(used!, item.estimate)}`, ...notes.map(n => n.map(p => p.text).join(''))]
   return {
     key: `external-${index}`,
     // 短名：Antigravity 的两组写成 AG
@@ -2352,6 +2368,7 @@ const externalRing = (item: ExternalItem, index: number, now: number): RingSpec 
     color,
     lines: short,
     tip: tip.filter(Boolean).join('，'),
+    estimate: item.estimate,
   }
 }
 
@@ -2372,7 +2389,7 @@ const ringGrid = (Box: any, Text: any, Svg: any, specs: RingSpec[], body: number
       {list.map(s => (
         <Box key={s.key} width={cell} flexDirection="column" alignItems="center">
           <Svg
-            source={s.used === null ? ringSvg(0, -1, '#888', '', s.tip) : ringSvg(s.used, s.elapsed, s.color, `${fmtPct(s.used)}%`, s.tip)}
+            source={s.used === null ? ringSvg(0, -1, '#888', '', s.tip) : ringSvg(s.used, s.elapsed, s.color, pctText(s.used, s.estimate), s.tip)}
             alt={s.tip}
             width={40}
             height={40}
@@ -2772,6 +2789,7 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
 
     const limits = (await read($, limitsA)).filter(l => !isScoped(l.kind))
+    const claudeEst = await read($, claudeEstA)
     const counted = await read($, tokensA)
     const liveUsd = await read($, costA)
     const context = await read($, contextA)
@@ -2804,7 +2822,7 @@ export const register: Register = on => {
               {lineMeter(Text, l.percentUsed, bandLimitColor(l, now), 8)}
               <Text color={bandLimitColor(l, now)} weight="semibold" tabular>
                 {' '}
-                {fmtPct(l.percentUsed)}%
+                {pctText(l.percentUsed, claudeEst)}
               </Text>
               {l.resetsAt ? <Text dimColor> ↻ {fmtLeftZh(Date.parse(l.resetsAt) - now)}</Text> : null}
             </Text>
@@ -2941,7 +2959,8 @@ export const register: Register = on => {
     }
 
     const external = await read($, externalA)
-    const rings = [...weekly.map(({ l, pace }) => weeklyRing(l, pace, now)), ...external.map((item, i) => externalRing(item, i, now))]
+    const claudeEst = await read($, claudeEstA)
+    const rings = [...weekly.map(({ l, pace }) => weeklyRing(l, pace, now, claudeEst)), ...external.map((item, i) => externalRing(item, i, now))]
     const externalAge6 = externalAge(external, now)
     const externalOld = externalAge6 !== null && externalAge6 > 6 * 3600_000 ? externalAge6 : null
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
@@ -3029,7 +3048,7 @@ export const register: Register = on => {
                   {/* 时间过了多少看进度条上的竖线，这里只写已用的百分比 */}
                   {pace ? (
                     <Text tabular weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
-                      {fmtPct(pace.used)}%
+                      {pctText(pace.used, claudeEst)}
                     </Text>
                   ) : (
                     <Text dimColor>已重置</Text>

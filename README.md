@@ -136,6 +136,8 @@ The pane (rough sketch; the real one draws thin bars and a line chart):
 
 If `~/.claude/usage-bar-external.json` exists, the panel shows an extra block below the weekly progress with usage from other services: Cursor (monthly usage, pay-as-you-go), Antigravity (weekly and 5-hour windows per group) and OpenAI (credit grant used, remaining, expiry). Something else has to write that file; the mod reads it once a minute and never writes it. If the file is missing or unreadable, the block is not shown. The format is described in the Chinese README; every service is optional, and `{ "error": "…" }` shows as unavailable.
 
+An optional `~/.claude/usage-bar-estimates.json` says which readings are estimates, e.g. `{"claude-limits": false, "cursor": false, "antigravity": false, "openai": true}`; those percentages and amounts get a ≈ prefix. Without the file only an OpenAI reading marked `lagging` counts as an estimate. Claude dollar costs, computed at list prices, always carry ≈.
+
 ## Privacy and network
 
 - Transcripts are read for usage metadata: model, token counts, timestamps, working folder and titles. The only message text it reads is the start of the first prompt, which it keeps (up to 40 characters) as a fallback title when a conversation has none.

@@ -132,6 +132,8 @@
 
 每一样都可以缺；某一样写 `{ "error": "…" }` 时显示「读不到」。`lagging` 为真表示花费数可能滞后，剩余写成「剩约」。只写日期的到期日算到那天本地时间结束。
 
+另有一个可选文件 `~/.claude/usage-bar-estimates.json`，标明哪些数算估算，比如 `{"claude-limits": false, "cursor": false, "antigravity": false, "openai": true}`。为 true 的那几项，百分比和金额前面带 ≈。没有这个文件时，只有带 `lagging` 的 OpenAI 算估算。按标价算出来的 Claude 美元费用本来就一律带 ≈。
+
 ## 隐私和联网
 
 - 对话记录只读用量信息：模型、token 数、时间、工作文件夹、标题。读到的对话内容只有第一句提问的开头：对话没有标题时，保留最多 40 个字当标题。

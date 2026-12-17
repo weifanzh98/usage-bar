@@ -1,5 +1,6 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
-export type ExternalItem = { name: string; readAt: number | null } & (
+/** estimate：这个数算估算，界面上带 ≈（哪些算，由 usage-bar-estimates.json 定） */
+export type ExternalItem = { name: string; readAt: number | null; estimate: boolean } & (
   | { kind: 'error' }
   | { kind: 'cursor'; used: number; reset: number | null; cents: number | null; limit: number | null }
   | { kind: 'antigravity'; used: number; reset: number | null; short: number | null }
@@ -90,6 +91,7 @@ declare module 'claude-code' {
       summary: Shaped<Summary>
       view: Shaped<View>
       external: Shaped<ExternalItem[]>
+      claudeEstimate: boolean
       history: Shaped<HistCycle[]>
     }
   }
