@@ -116,10 +116,27 @@
 - **上下文**是引擎自己的读数，和它的状态栏同一个数：最近一次回复的输入侧（未缓存、写缓存、读缓存合计）÷ 模型的上下文窗口。压缩后会变小。
 - **限额百分比**是账号的真实数字：「全部模型」的窗口来自引擎，按模型的每周窗口来自 app 用量页用的那个接口。哪个对话拿到新读数就共享给所有对话。
 
+## 外部工具（可选）
+
+`~/.claude/usage-bar-external.json` 存在时，面板在「本周期进度」下面多一块「外部工具」，显示别的服务的用量：Cursor（本月已用、按量付费）、Antigravity（每组每周和 5 小时窗口）、OpenAI（赠额已用、剩余、到期）。这个文件要你自己用别的程序写，mod 每分钟读一次，只读不写；文件不存在或读不懂时这一块不出现。格式：
+
+```json
+{
+  "cursor": { "readAt": "2026-12-17T16:00:00Z", "usedPercent": 40, "resetsAt": "2027-01-08T00:00:00Z",
+              "payAsYouGo": { "usedCents": 0, "limitCents": 20000 } },
+  "antigravity": { "readAt": "…", "buckets": [ { "id": "gemini-weekly", "remainingFraction": 0.09, "resetAt": "…" },
+                                               { "id": "gemini-5h", "remainingFraction": 1, "resetAt": "…" } ] },
+  "openai": { "readAt": "…", "spentUsd": 12.5, "grantUsd": 100, "grantExpires": "2026-12-31", "lagging": true }
+}
+```
+
+每一样都可以缺；某一样写 `{ "error": "…" }` 时显示「读不到」。`lagging` 为真表示花费数可能滞后，剩余写成「剩约」。只写日期的到期日算到那天本地时间结束。
+
 ## 隐私和联网
 
 - 对话记录只读用量信息：模型、token 数、时间、工作文件夹、标题。读到的对话内容只有第一句提问的开头：对话没有标题时，保留最多 40 个字当标题。
 - 每个对话的统计摘要、设置、走势图用的读数，都存在 mod 自己的存档文件里（`~/.claude/plugins/store/`），不写别的文件。
+- 另外只读一个可选文件 `~/.claude/usage-bar-external.json`（见「外部工具」），不读里面没用到的字段。
 - **只有一个网络请求**：`GET https://api.anthropic.com/api/oauth/usage`，用来拿按模型的每周窗口。它通过引擎代持的登录凭证发出：mod 看不到凭证本身，引擎也只肯把它发给 Anthropic 的域名。所有打开的会话合起来最多每 3 分钟一次。没有别的请求，不上报任何数据。
 
 ## 局限

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Amounts, Context, HistCycle, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
+import type { Amounts, Context, ExternalItem, HistCycle, Limit, Range, Row, Share, Summary, Tokens, View } from '../types'
 
 // ───────── 可调参数 ─────────
 const LIMIT_WARN = 50 // 限额用量 ≥50% 变黄
@@ -81,6 +81,7 @@ const viewA = atom(
   // limit 的含义改过（0 = 自动折叠）：换标签，丢掉旧版本存下的 limit
   { shape: 'view-3' },
 )
+const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-1' })
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
 
 // ───────── 格式化 ─────────
@@ -493,6 +494,7 @@ const newDigest = (id: string, dir: string): Digest => ({
   isSide: false,
   firstTs: 0,
 })
+const locateTranscript = (transcript: string) => /^((.+)\/[^/]+)\/([^/]+)\.jsonl$/.exec(transcript.replace(/\\/g, '/'))
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isMarks = (m: unknown): m is Mark[] =>
   Array.isArray(m) && m.every(x => Array.isArray(x) && x.length === 2 && isNum(x[0]) && isNum(x[1]))
@@ -961,7 +963,7 @@ async function scan($: EngineInterface) {
       // 不知道自己的记录在哪：这一轮只用已有的摘要
     }
     scannedTranscript = transcript
-    const located = /^((.+)\/[^/]+)\/([^/]+)\.jsonl$/.exec(transcript.replace(/\\/g, '/'))
+    const located = locateTranscript(transcript)
     const selfDir = located?.[1]
     const root = located?.[2]
     const selfId = located?.[3] ?? ''
@@ -1717,6 +1719,84 @@ async function noteLimits($: EngineInterface, list: unknown) {
   await shareLimits($)
 }
 
+// 只保留面板要用的读数，错误详情不进状态
+const externalItems = (data: any): ExternalItem[] => {
+  const items: ExternalItem[] = []
+  const numberOf = (v: unknown) => isNum(v) ? v : null
+  const timeOf = (v: unknown) => typeof v === 'string' ? numberOf(Date.parse(v)) : null
+  // 只写了日期的到期日（2026-12-31）算到那天本地时间结束，不按零点少算一天
+  const dateOnly = (v: unknown) => {
+    const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1).getTime() : null
+  }
+  const failed = (name: string, value: any) => {
+    if (typeof value?.error !== 'string') return false
+    items.push({ kind: 'error', name, readAt: timeOf(value.readAt) })
+    return true
+  }
+
+  const c = data?.cursor
+  if (!failed('Cursor', c) && isNum(c?.usedPercent)) {
+    items.push({
+      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), used: c.usedPercent, reset: timeOf(c.resetsAt),
+      cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
+    })
+  }
+
+  const a = data?.antigravity
+  if (!failed('Antigravity', a) && Array.isArray(a?.buckets)) {
+    // 两种窗口在文件里不一定挨着，也不一定谁在前
+    const groups = new Map<string, { used?: number; reset?: number | null; short?: number }>()
+    for (const b of a.buckets) {
+      const match = typeof b?.id === 'string' && /^([^-]+)-(weekly|5h)$/.exec(b.id)
+      if (!match || !isNum(b.remainingFraction) || b.remainingFraction < 0 || b.remainingFraction > 1) continue
+      const group = match[1]!
+      const entry = groups.get(group) ?? {}
+      const used = (1 - b.remainingFraction) * 100
+      if (match[2] === 'weekly') {
+        entry.used = used
+        entry.reset = timeOf(b.resetAt)
+      } else entry.short = used
+      groups.set(group, entry)
+    }
+    const names = [...groups.keys()].sort((x, y) => Number(y === 'gemini') - Number(x === 'gemini'))
+    for (const group of names) {
+      const entry = groups.get(group)!
+      if (entry.used === undefined) continue
+      const label = group === 'gemini' ? 'Gemini' : group === '3p' ? '第三方' : group
+      items.push({
+        kind: 'antigravity', name: `Antigravity ${label}`, readAt: timeOf(a.readAt),
+        used: entry.used, reset: entry.reset ?? null, short: entry.short ?? null,
+      })
+    }
+  }
+
+  const o = data?.openai
+  if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
+    items.push({
+      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), spent: o.spentUsd,
+      grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
+      expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
+    })
+  }
+  return items
+}
+
+async function refreshExternal($: EngineInterface) {
+  let items: ExternalItem[] = []
+  try {
+    // 首轮刷新早于扫描，切换对话也可能换目录
+    const root = locateTranscript(String((await $.session.info()).transcriptPath ?? ''))?.[2]
+    if (root && root.includes('/')) {
+      const path = root.slice(0, root.lastIndexOf('/')) + '/usage-bar-external.json'
+      items = externalItems(JSON.parse(await $.fs.read(path)))
+    }
+  } catch {
+    // 文件可能刚好在重写，先撤掉旧读数
+  }
+  if (JSON.stringify(items) !== JSON.stringify(await read($, externalA))) await update($, externalA, () => items)
+}
+
 // ───────── 画图用的小零件 ─────────
 // 细线进度条：前 filled 格着色，其余变暗
 // 按模型（或按用途）的窗口（seven_day_Fable 之类）不放进输入框那一行，在面板的「本周期进度」里看
@@ -1725,16 +1805,19 @@ const WEEK = 7 * DAY
 
 /**
  * 一个每周窗口走到哪了：已用多少、时间过了多少、按现在的速度到重置时会到多少。
- * 窗口开头那一天数据太少，不做预测（pace 为 null）
+ * 窗口开头那一天数据太少，不做预测（projected 为 null）
  */
 const paceOf = (l: Limit, now: number) => {
   const resets = l.resetsAt ? Date.parse(l.resetsAt) : NaN
   // 没报重置时间（窗口还没开始走）：只有已用多少，没有时间进度
   if (!l.resetsAt) return { used: Math.max(0, l.percentUsed), elapsed: -1, projected: null as number | null, fullAt: 0 }
   if (!(resets > now)) return null
-  const start = resets - WEEK
-  const elapsed = Math.min(1, Math.max(0, (now - start) / WEEK))
-  const used = Math.max(0, l.percentUsed)
+  return windowPace(l.percentUsed, resets - WEEK, resets, now)
+}
+
+const windowPace = (percent: number, start: number, resets: number, now: number) => {
+  const elapsed = Math.min(1, Math.max(0, (now - start) / (resets - start)))
+  const used = Math.max(0, percent)
   if (elapsed < 1 / 7 || used <= 0) return { used, elapsed, projected: null as number | null, fullAt: 0 }
   const projected = used / elapsed
   // 按这个速度什么时候用满
@@ -1751,7 +1834,7 @@ const paceMeter = (Text: any, used: number, elapsed: number, color: string, cell
   const mark = Math.min(cells - 1, Math.max(0, Math.round(elapsed * cells) - 1))
   const parts: any[] = []
   for (let i = 0; i < cells; i++) {
-    if (i === mark) parts.push(<Text key={`m${i}`} color="claude">┃</Text>)
+    if (elapsed >= 0 && i === mark) parts.push(<Text key={`m${i}`} color="claude">┃</Text>)
     else parts.push(<Text key={`c${i}`} color={i < filled ? color : undefined} dimColor={i >= filled}>━</Text>)
   }
   return <Text mono>{parts}</Text>
@@ -2032,8 +2115,117 @@ const paceSvg = (used: number, elapsed: number, tone: string) => {
   return barSvg(
     `<rect x="0" y="10" width="${BAR_W}" height="12" rx="6" fill="#888" fill-opacity="0.22"/>` +
       (fill > 0 ? `<rect x="0" y="10" width="${f1(fill)}" height="12" rx="6" fill="${TONES[tone] ?? tone}"/>` : '') +
-      `<rect x="${f1(mark - 4)}" y="1" width="8" height="30" rx="4" fill="#BBB"/>`,
+      (elapsed < 0 ? '' : `<rect x="${f1(mark - 4)}" y="1" width="8" height="30" rx="4" fill="#BBB"/>`),
     H,
+  )
+}
+
+// 上月没有同一天时取月末，避免 3 月 31 日倒推后还在 3 月
+const previousMonth = (reset: number) => {
+  const d = new Date(reset)
+  const day = d.getUTCDate()
+  d.setUTCDate(0)
+  d.setUTCDate(Math.min(day, d.getUTCDate()))
+  return d.getTime()
+}
+
+type NotePart = { text: string; bold?: boolean; color?: string }
+const externalPanel = (Box: any, Text: any, Svg: any, items: ExternalItem[], now: number, body: number, terminal: boolean) => {
+  let oldest: number | null = null
+  for (const { readAt } of items) {
+    if (readAt !== null && (oldest === null || readAt < oldest)) oldest = readAt
+  }
+  const age = oldest === null ? null : now - oldest
+  const stale = age !== null && age > DAY
+
+  // 名字里经常中英文混排，桌面端也按整格留足位置
+  const cellsOf = (s: string) => widthOf(s, true)
+  const row = (item: ExternalItem, index: number) => {
+    const key = `external-${index}`
+    let used: number | null = null
+    let elapsed = -1
+    let color = 'success'
+    const notes: NotePart[][] = []
+    const bold = (text: string, color?: string): NotePart => ({ text, bold: true, color })
+    if (item.kind === 'openai') {
+      if (item.grant === null) {
+        notes.push([{ text: '已花 ' }, bold(fmtUsd(item.spent))])
+      } else {
+        const pct = item.spent / item.grant * 100
+        if (isNum(pct)) {
+          used = pct
+          color = limitColor(used)
+        }
+        notes.push([{ text: item.lagging ? '剩约 ' : '剩 ' }, bold(fmtUsd(Math.max(0, item.grant - item.spent)))])
+        if (item.expires !== null) notes.push([bold(fmtLeftZh(item.expires - now)), { text: ' 后到期' }])
+      }
+    } else if (item.kind !== 'error') {
+      used = item.used
+      if (item.reset !== null) {
+        const start = item.kind === 'cursor' ? previousMonth(item.reset) : item.reset - WEEK
+        const pace = windowPace(used, start, item.reset, now)
+        elapsed = pace.elapsed
+        color = paceColor(used, elapsed, pace.projected)
+        notes.push([bold(fmtLeftZh(item.reset - now)), { text: ' 后重置' }])
+      } else color = limitColor(used)
+      if (item.kind === 'cursor' && item.cents !== null) {
+        const pay = [{ text: '按量 ' }, bold(fmtUsd(item.cents / 100), item.cents > 0 ? 'warning' : undefined)]
+        if (item.cents > 0 && item.limit !== null) pay.push({ text: ` / ${fmtUsd(item.limit / 100)}` })
+        notes.push(pay)
+      }
+      if (item.kind === 'antigravity' && item.short !== null) {
+        notes.push([{ text: '5小时 ' }, bold(`${fmtPct(item.short)}%`, limitColor(item.short))])
+      }
+    }
+
+    // 窄面板先在分隔点换行，时间和金额各自读完整
+    const lines: NotePart[][] = []
+    const fits = (parts: NotePart[]) => cellsOf(parts.map(p => p.text).join('')) * (terminal ? 1 : 0.86) <= body
+    for (const note of notes) {
+      const prev = lines[lines.length - 1]
+      const sep = { text: ' · ' }
+      if (prev && fits([...prev, sep, ...note])) prev.push(sep, ...note)
+      else if (!fits(note) && note.length === 3) lines.push(note.slice(0, 2), note.slice(2))
+      else lines.push(note)
+    }
+    const right = item.kind === 'error' ? '读不到' : used === null ? '' : `${fmtPct(used)}%`
+    const room = body - 1 - cellsOf(right)
+    const alt = `已用 ${right}` + (elapsed < 0 ? '' : `，时间过了 ${Math.round(elapsed * 100)}%`)
+    return (
+      <Box key={key} flexDirection="column" gap="xs">
+        <Box key={`${key}-head`} flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text weight="semibold">{clip(item.name, room, true)}</Text>
+          {item.kind === 'error' ? <Text dimColor>读不到</Text> : used === null ? null : (
+            <Text tabular weight="semibold" color={color}>{right}</Text>
+          )}
+        </Box>
+        {used === null ? null : Svg ? (
+          <Svg key={`${key}-meter`} source={paceSvg(used, elapsed, color)} alt={alt} />
+        ) : paceMeter(Text, used, elapsed, color, Math.min(64, body))}
+        {lines.map((parts, i) => (
+          <Text key={`${key}-note-${i}`} size="footnote">
+            {parts.map((p, j) => p.bold ? (
+              <Text key={`n${j}`} weight="semibold" color={p.color}>{p.text}</Text>
+            ) : (
+              <Text key={`d${j}`} dimColor>{p.text}</Text>
+            ))}
+          </Text>
+        ))}
+      </Box>
+    )
+  }
+  return (
+    <Box key="external" flexDirection="column" gap="sm">
+      <Box key="external-title" flexDirection="row" justifyContent="space-between" gap={1}>
+        <Text size="footnote" dimColor>外部工具</Text>
+        {age === null ? null : stale ? (
+          <Text size="footnote" color="warning">{fmtAgo(age)}</Text>
+        ) : (
+          <Text size="footnote" dimColor>{fmtAgo(age)}</Text>
+        )}
+      </Box>
+      {items.map(row)}
+    </Box>
   )
 }
 
@@ -2290,6 +2482,11 @@ export const register: Register = on => {
       }
     }
     const refresh = async () => {
+      try {
+        await refreshExternal($)
+      } catch {
+        // 外部读数的状态不可用时，照常刷新本对话
+      }
       try {
         const u = await $.session.usage()
         const usd = u.cost?.usd ?? null
@@ -2584,6 +2781,7 @@ export const register: Register = on => {
       )
     }
 
+    const external = await read($, externalA)
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
     const body = Math.max(20, e.props.bodyColumns ?? 30)
     const cells = Math.max(12, Math.min(60, body - 4))
@@ -2709,6 +2907,9 @@ export const register: Register = on => {
           </Box>
         ) : null}
         {weekly.length > 0 ? rule('rule-pace') : null}
+
+        {external.length > 0 ? externalPanel(Box, Text, Svg, external, now, body, isTerminal) : null}
+        {external.length > 0 ? rule('rule-external') : null}
 
         {/* 控制区：四个范围、排序、分组排在一行。桌面端的按钮自带内边距，用小一号的字才放得下；
             面板窄到还放不下时排序和分组另起一行 */}

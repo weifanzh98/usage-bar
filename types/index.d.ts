@@ -1,4 +1,10 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+export type ExternalItem = { name: string; readAt: number | null } & (
+  | { kind: 'error' }
+  | { kind: 'cursor'; used: number; reset: number | null; cents: number | null; limit: number | null }
+  | { kind: 'antigravity'; used: number; reset: number | null; short: number | null }
+  | { kind: 'openai'; spent: number; grant: number | null; expires: number | null; lagging: boolean }
+)
 export type Tokens = { input: number; output: number }
 /** 本对话的上下文：最近一次回复的输入侧（未缓存 + 写缓存 + 读缓存）占模型上下文窗口多少，引擎给的 */
 export type Context = { tokens: number; window: number; percent: number }
@@ -83,6 +89,7 @@ declare module 'claude-code' {
       rows: Shaped<Row[]>
       summary: Shaped<Summary>
       view: Shaped<View>
+      external: Shaped<ExternalItem[]>
       history: Shaped<HistCycle[]>
     }
   }

@@ -132,10 +132,15 @@ The pane (rough sketch; the real one draws thin bars and a line chart):
 - **Context** is the engine's own reading, the same figure as its status line: the last reply's input side (uncached, cache-written and cache-read tokens together) over the model's context window. It drops after a compaction.
 - **Rate-limit percentages** are your account's real figures. The engine reports the all-models windows; per-model weekly windows come from the endpoint the app's usage page uses. A newer reading in any conversation is shared with all of them.
 
+## External tools (optional)
+
+If `~/.claude/usage-bar-external.json` exists, the panel shows an extra block below the weekly progress with usage from other services: Cursor (monthly usage, pay-as-you-go), Antigravity (weekly and 5-hour windows per group) and OpenAI (credit grant used, remaining, expiry). Something else has to write that file; the mod reads it once a minute and never writes it. If the file is missing or unreadable, the block is not shown. The format is described in the Chinese README; every service is optional, and `{ "error": "…" }` shows as unavailable.
+
 ## Privacy and network
 
 - Transcripts are read for usage metadata: model, token counts, timestamps, working folder and titles. The only message text it reads is the start of the first prompt, which it keeps (up to 40 characters) as a fallback title when a conversation has none.
 - Per-conversation summaries, settings and the readings for the trend chart are saved in the mod's own file in `~/.claude/plugins/store/`. Nothing else is written.
+- It also reads one optional file, `~/.claude/usage-bar-external.json` (see External tools).
 - **One network request:** `GET https://api.anthropic.com/api/oauth/usage`, for the per-model weekly windows. It is sent through the engine's credential handle: the mod never sees your token, and the engine only sends it to Anthropic's domain. All open sessions together make at most one request every 3 minutes. No other requests, no telemetry.
 
 ## Limitations

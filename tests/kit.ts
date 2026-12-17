@@ -90,6 +90,7 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
   const logs: string[] = []
   const reads: { path: string; offset: number; length: number | undefined }[] = []
   const lists: string[] = []
+  const externalReads = { count: 0 } // 外部文件被读了几次（只给外部工具的测试用）
   const failReads = new Map<string, Set<number>>() // 路径 → 第几次读要失败（从 1 数）
   const readCount = new Map<string, number>()
   const failLists = new Set<string>() // 列目录要失败的目录
@@ -142,6 +143,13 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
   on('fs.exists', (_, e) => ({ value: [...files.keys()].some(p => p === norm(e.path) || p.startsWith(norm(e.path) + '/')) }))
   on('fs.read', async (_, e) => {
     const p = norm(e.path)
+    // 外部工具文件（~/.claude/usage-bar-external.json）和对话记录的读取无关：不记进 reads，也不计入读取次数
+    if (p === `${ROOT.slice(0, ROOT.lastIndexOf('/'))}/usage-bar-external.json`) {
+      externalReads.count++
+      const b = files.get(p)
+      if (!b) throw new Error(`ENOENT: ${p}`)
+      return { value: dec.decode(b) }
+    }
     reads.push({ path: p, offset: e.offset ?? 0, length: e.length })
     const nth = (readCount.get(p) ?? 0) + 1
     readCount.set(p, nth)
@@ -206,6 +214,7 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     store,
     logs,
     reads,
+    externalReads,
     lists,
     fetches,
     /** 让某个文件的第 nth 次读取失败 */
@@ -222,6 +231,10 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     opened,
     state,
     panes: () => panes,
+    putAbsolute: (path: string, text: string, mtime = opts.now - 1000) => {
+      files.set(norm(path), enc.encode(text))
+      mtimes.set(norm(path), mtime)
+    },
     /** 写入（覆盖）一个文件 */
     put: (dir: string, name: string, text: string, mtime = opts.now - 1000) => {
       files.set(path(dir, name), enc.encode(text))
