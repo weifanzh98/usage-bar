@@ -326,3 +326,30 @@ export const amount = (text: string | undefined) => {
 
 /** 两个金额差不到一分钱的万分之一 */
 export const near = (a: number, b: number) => Math.abs(a - b) < 1e-6
+
+const flatText = (node: any): string => (typeof node === 'string' ? node : (node?.children ?? []).map(flatText).join(''))
+/** 桌面端圆环网格里的每一格：每周窗口 `pace-<kind>`、外部工具 `external-N`。
+ *  官方引擎的 findAll 只给 Box 留 key，Text 和 Svg 不带 key：按格子的 children 取（Svg、短名 Text、0–2 行说明 Text） */
+export type RingCell = { key: string; name: string; pct: string | undefined; lines: string[]; alt: string | undefined; source: string; node: any }
+export const ringCells = async (ui: any): Promise<RingCell[]> => {
+  const all: any[] = await ui.findAll({})
+  return all
+    .filter(a => a.type === 'Box' && /^(pace-.+|external-\d+)$/.test(String(a.key)))
+    .map(a => {
+      const kids: any[] = a.children ?? []
+      const svg = kids.find(c => c.type === 'Svg')
+      const texts = kids.filter(c => c.type === 'Text')
+      const source = String(svg?.props?.source ?? '')
+      return {
+        key: String(a.key),
+        name: flatText(texts[0]),
+        pct: /<text[^>]*>([^<]*)<\/text>/.exec(source)?.[1],
+        lines: texts.slice(1).map(flatText),
+        alt: svg?.props?.alt as string | undefined,
+        source,
+        node: a,
+      }
+    })
+}
+/** 每周窗口格（不含外部工具） */
+export const paceCells = async (ui: any) => (await ringCells(ui)).filter(c => c.key.startsWith('pace-'))

@@ -2129,58 +2129,139 @@ const previousMonth = (reset: number) => {
   return d.getTime()
 }
 
+// 外部工具的圆环：底圈、已用的一段弧（从正上方顺时针）、时间走到哪的一道短刻度，百分比写在圈里
+const RING = 100
+const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip = '') => {
+  const c = RING / 2
+  const r = 40
+  const color = TONES[tone] ?? tone
+  const at = (f: number): [number, number] => {
+    const a = f * 2 * Math.PI - Math.PI / 2
+    return [c + r * Math.cos(a), c + r * Math.sin(a)]
+  }
+  const f = Math.min(1, Math.max(0, used / 100))
+  let arc = ''
+  if (f >= 0.999) arc = `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${color}" stroke-width="10"/>`
+  else if (f > 0) {
+    const [x, y] = at(Math.max(f, 0.02))
+    arc = `<path d="M ${c} ${c - r} A ${r} ${r} 0 ${f > 0.5 ? 1 : 0} 1 ${f1(x)} ${f1(y)}" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round"/>`
+  }
+  let tick = ''
+  if (elapsed >= 0) {
+    const a = elapsed * 2 * Math.PI - Math.PI / 2
+    const [x1, y1] = [c + (r - 9) * Math.cos(a), c + (r - 9) * Math.sin(a)]
+    const [x2, y2] = [c + (r + 9) * Math.cos(a), c + (r + 9) * Math.sin(a)]
+    tick = `<line x1="${f1(x1)}" y1="${f1(y1)}" x2="${f1(x2)}" y2="${f1(y2)}" stroke="#BBB" stroke-width="4" stroke-linecap="round"/>`
+  }
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${RING} ${RING}" width="${RING}" height="${RING}">` +
+    (tip ? `<title>${esc(tip)}</title>` : '') +
+    `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="#888" stroke-opacity="0.22" stroke-width="10"/>` +
+    arc +
+    tick +
+    `<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-size="28" font-weight="600" fill="${color}">${esc(label)}</text>` +
+    '</svg>'
+  )
+}
+
 type NotePart = { text: string; bold?: boolean; color?: string }
-const externalPanel = (Box: any, Text: any, Svg: any, items: ExternalItem[], now: number, body: number, terminal: boolean) => {
+const boldPart = (text: string, color?: string): NotePart => ({ text, bold: true, color })
+// 时间只取最大的单位：21天、22小时、45分钟（圆环下面地方小）
+const leftShort = (ms: number) => {
+  const m = Math.max(0, Math.floor(ms / 60000))
+  return m >= 1440 ? `${Math.floor(m / 1440)}天` : m >= 60 ? `${Math.floor(m / 60)}小时` : `${m}分钟`
+}
+const noteText = (Text: any, parts: NotePart[], key: string) => (
+  <Text key={key} size="footnote">
+    {parts.map((p, j) =>
+      p.bold ? (
+        <Text key={`n${j}`} weight="semibold" color={p.color}>
+          {p.text}
+        </Text>
+      ) : (
+        <Text key={`d${j}`} dimColor>
+          {p.text}
+        </Text>
+      ),
+    )}
+  </Text>
+)
+
+// 外部工具的一项：百分比、颜色、时间进度，和长短两种说明
+// （notes 给终端的横排和悬停提示用，几段用「·」连；short 给圆环下面用，只留最要紧的）
+const externalFacts = (item: ExternalItem, now: number) => {
+  let used: number | null = null
+  let elapsed = -1
+  let color = 'success'
+  const notes: NotePart[][] = []
+  const short: NotePart[][] = []
+  if (item.kind === 'openai') {
+    if (item.grant === null) {
+      notes.push([{ text: '已花 ' }, boldPart(fmtUsd(item.spent))])
+      // 圆环下只写整美元：剩的往下取、花的往上取，宁可显得紧一点
+      short.push([{ text: '已花 ' }, boldPart(`$${Math.ceil(item.spent)}`)])
+    } else {
+      const pct = (item.spent / item.grant) * 100
+      if (isNum(pct)) {
+        used = pct
+        color = limitColor(used)
+      }
+      const left = Math.max(0, item.grant - item.spent)
+      notes.push([{ text: item.lagging ? '剩约 ' : '剩 ' }, boldPart(fmtUsd(left))])
+      // 花费可能滞后时带 ≈
+      short.push([{ text: '剩 ' }, boldPart(`${item.lagging ? '≈' : ''}$${Math.floor(left)}`)])
+      if (item.expires !== null) {
+        notes.push([boldPart(fmtLeftZh(item.expires - now)), { text: ' 后到期' }])
+        // 三天内到期才在圆环下另起一行提醒
+        if (item.expires - now < 3 * DAY) short.push([boldPart(leftShort(item.expires - now), 'warning'), { text: ' 到期' }])
+      }
+    }
+  } else if (item.kind !== 'error') {
+    used = item.used
+    if (item.reset !== null) {
+      const start = item.kind === 'cursor' ? previousMonth(item.reset) : item.reset - WEEK
+      const pace = windowPace(used, start, item.reset, now)
+      elapsed = pace.elapsed
+      color = paceColor(used, elapsed, pace.projected)
+      notes.push([boldPart(fmtLeftZh(item.reset - now)), { text: ' 后重置' }])
+      // 和输入框上方那一行一样，用 ↻ 表示多久后重置
+      short.push([{ text: '↻ ' }, boldPart(leftShort(item.reset - now))])
+    } else color = limitColor(used)
+    if (item.kind === 'cursor' && item.cents !== null) {
+      const pay = [{ text: '按量 ' }, boldPart(fmtUsd(item.cents / 100), item.cents > 0 ? 'warning' : undefined)]
+      notes.push(item.cents > 0 && item.limit !== null ? [...pay, { text: ` / ${fmtUsd(item.limit / 100)}` }] : pay)
+      // 圆环下只在开始花钱时写
+      if (item.cents > 0) short.push([{ text: '按量 ' }, boldPart(`$${Math.ceil(item.cents / 100)}`, 'warning')])
+    }
+    if (item.kind === 'antigravity' && item.short !== null) {
+      notes.push([{ text: '5小时 ' }, boldPart(`${fmtPct(item.short)}%`, limitColor(item.short))])
+      // 圆环下只在 5 小时窗口用过一半时写
+      if (item.short >= LIMIT_WARN) short.push([{ text: '5h ' }, boldPart(`${fmtPct(item.short)}%`, limitColor(item.short))])
+    }
+  } else short.push([{ text: '读不到' }])
+  return { used, elapsed, color, notes, short }
+}
+
+// 外部工具的读数有多旧：取各项里最早的那次
+const externalAge = (items: ExternalItem[], now: number) => {
   let oldest: number | null = null
   for (const { readAt } of items) {
     if (readAt !== null && (oldest === null || readAt < oldest)) oldest = readAt
   }
-  const age = oldest === null ? null : now - oldest
-  const stale = age !== null && age > DAY
+  return oldest === null ? null : now - oldest
+}
 
-  // 名字里经常中英文混排，桌面端也按整格留足位置
+// 终端（没有矢量图）的外部工具：标题行，每项名字 + 百分比、字符进度条、说明
+const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, body: number) => {
+  const age = externalAge(items, now)
+  const stale = age !== null && age > DAY
   const cellsOf = (s: string) => widthOf(s, true)
   const row = (item: ExternalItem, index: number) => {
     const key = `external-${index}`
-    let used: number | null = null
-    let elapsed = -1
-    let color = 'success'
-    const notes: NotePart[][] = []
-    const bold = (text: string, color?: string): NotePart => ({ text, bold: true, color })
-    if (item.kind === 'openai') {
-      if (item.grant === null) {
-        notes.push([{ text: '已花 ' }, bold(fmtUsd(item.spent))])
-      } else {
-        const pct = item.spent / item.grant * 100
-        if (isNum(pct)) {
-          used = pct
-          color = limitColor(used)
-        }
-        notes.push([{ text: item.lagging ? '剩约 ' : '剩 ' }, bold(fmtUsd(Math.max(0, item.grant - item.spent)))])
-        if (item.expires !== null) notes.push([bold(fmtLeftZh(item.expires - now)), { text: ' 后到期' }])
-      }
-    } else if (item.kind !== 'error') {
-      used = item.used
-      if (item.reset !== null) {
-        const start = item.kind === 'cursor' ? previousMonth(item.reset) : item.reset - WEEK
-        const pace = windowPace(used, start, item.reset, now)
-        elapsed = pace.elapsed
-        color = paceColor(used, elapsed, pace.projected)
-        notes.push([bold(fmtLeftZh(item.reset - now)), { text: ' 后重置' }])
-      } else color = limitColor(used)
-      if (item.kind === 'cursor' && item.cents !== null) {
-        const pay = [{ text: '按量 ' }, bold(fmtUsd(item.cents / 100), item.cents > 0 ? 'warning' : undefined)]
-        if (item.cents > 0 && item.limit !== null) pay.push({ text: ` / ${fmtUsd(item.limit / 100)}` })
-        notes.push(pay)
-      }
-      if (item.kind === 'antigravity' && item.short !== null) {
-        notes.push([{ text: '5小时 ' }, bold(`${fmtPct(item.short)}%`, limitColor(item.short))])
-      }
-    }
-
+    const { used, elapsed, color, notes } = externalFacts(item, now)
     // 窄面板先在分隔点换行，时间和金额各自读完整
     const lines: NotePart[][] = []
-    const fits = (parts: NotePart[]) => cellsOf(parts.map(p => p.text).join('')) * (terminal ? 1 : 0.86) <= body
+    const fits = (parts: NotePart[]) => cellsOf(parts.map(p => p.text).join('')) <= body
     for (const note of notes) {
       const prev = lines[lines.length - 1]
       const sep = { text: ' · ' }
@@ -2190,43 +2271,121 @@ const externalPanel = (Box: any, Text: any, Svg: any, items: ExternalItem[], now
     }
     const right = item.kind === 'error' ? '读不到' : used === null ? '' : `${fmtPct(used)}%`
     const room = body - 1 - cellsOf(right)
-    const alt = `已用 ${right}` + (elapsed < 0 ? '' : `，时间过了 ${Math.round(elapsed * 100)}%`)
     return (
       <Box key={key} flexDirection="column" gap="xs">
         <Box key={`${key}-head`} flexDirection="row" justifyContent="space-between" gap={1}>
           <Text weight="semibold">{clip(item.name, room, true)}</Text>
-          {item.kind === 'error' ? <Text dimColor>读不到</Text> : used === null ? null : (
-            <Text tabular weight="semibold" color={color}>{right}</Text>
+          {item.kind === 'error' ? (
+            <Text dimColor>读不到</Text>
+          ) : used === null ? null : (
+            <Text tabular weight="semibold" color={color}>
+              {right}
+            </Text>
           )}
         </Box>
-        {used === null ? null : Svg ? (
-          <Svg key={`${key}-meter`} source={paceSvg(used, elapsed, color)} alt={alt} />
-        ) : paceMeter(Text, used, elapsed, color, Math.min(64, body))}
-        {lines.map((parts, i) => (
-          <Text key={`${key}-note-${i}`} size="footnote">
-            {parts.map((p, j) => p.bold ? (
-              <Text key={`n${j}`} weight="semibold" color={p.color}>{p.text}</Text>
-            ) : (
-              <Text key={`d${j}`} dimColor>{p.text}</Text>
-            ))}
-          </Text>
-        ))}
+        {used === null ? null : paceMeter(Text, used, elapsed, color, Math.min(64, body))}
+        {lines.map((parts, i) => noteText(Text, parts, `${key}-note-${i}`))}
       </Box>
     )
   }
   return (
     <Box key="external" flexDirection="column" gap="sm">
       <Box key="external-title" flexDirection="row" justifyContent="space-between" gap={1}>
-        <Text size="footnote" dimColor>外部工具</Text>
+        <Text size="footnote" dimColor>
+          外部工具
+        </Text>
         {age === null ? null : stale ? (
-          <Text size="footnote" color="warning">{fmtAgo(age)}</Text>
+          <Text size="footnote" color="warning">
+            {fmtAgo(age)}
+          </Text>
         ) : (
-          <Text size="footnote" dimColor>{fmtAgo(age)}</Text>
+          <Text size="footnote" dimColor>
+            {fmtAgo(age)}
+          </Text>
         )}
       </Box>
       {items.map(row)}
     </Box>
   )
+}
+
+// 桌面的圆环：一项一个，百分比写在圈里，下面是短名和一两行最要紧的；完整的说明在悬停提示里
+type RingSpec = {
+  key: string
+  name: string
+  used: number | null
+  elapsed: number
+  color: string
+  lines: NotePart[][]
+  tip: string
+}
+
+// 每周窗口（本周、Fable）的圆环：圈下写多久重置，按现在的速度会用满时再写多久用满
+const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number): RingSpec => {
+  const name = trendName(l.kind)
+  if (!pace) return { key: `pace-${l.kind}`, name, used: null, elapsed: -1, color: 'success', lines: [[{ text: '已重置' }]], tip: `${name}，已重置` }
+  const color = paceColor(pace.used, pace.elapsed, pace.projected)
+  const reset = l.resetsAt ? Date.parse(l.resetsAt) - now : NaN
+  const lines: NotePart[][] = []
+  const tip = [name, `已用 ${fmtPct(pace.used)}%`]
+  if (isNum(reset)) {
+    lines.push([{ text: '↻ ' }, boldPart(leftShort(reset))])
+    tip.push(`${fmtLeftZh(reset)} 后重置`)
+  }
+  if (pace.fullAt > 0) {
+    lines.push([boldPart(leftShort(pace.fullAt - now)), { text: ' 用满' }])
+    tip.push(`约 ${fmtLeftZh(pace.fullAt - now)} 用满`)
+  } else if (pace.projected !== null) tip.push(`按此速度重置时约 ${Math.round(pace.projected)}%`)
+  return { key: `pace-${l.kind}`, name, used: pace.used, elapsed: pace.elapsed, color, lines, tip: tip.join('，') }
+}
+
+const externalRing = (item: ExternalItem, index: number, now: number): RingSpec => {
+  const { used, elapsed, color, notes, short } = externalFacts(item, now)
+  const isEmpty = item.kind === 'error' || used === null
+  const tip = [item.name, isEmpty ? '' : `已用 ${fmtPct(used!)}%`, ...notes.map(n => n.map(p => p.text).join(''))]
+  return {
+    key: `external-${index}`,
+    // 短名：Antigravity 的两组写成 AG
+    name: item.name.replace(/^Antigravity(?= )/, 'AG'),
+    used: isEmpty ? null : used,
+    elapsed,
+    color,
+    lines: short,
+    tip: tip.filter(Boolean).join('，'),
+  }
+}
+
+// 一行排几个：每个至少 9 格，面板约 29 格起一行 3 个；排不满时几行尽量一样多（4 个放得下 3 个时排成 2 + 2）
+const RING_CELL = 9
+const ringLayout = (count: number, body: number) => {
+  const fit = Math.max(1, Math.floor((body + 1) / (RING_CELL + 1)))
+  const perRow = Math.ceil(count / Math.ceil(count / fit))
+  return { perRow, cell: Math.floor((body - (perRow - 1)) / perRow) }
+}
+
+const ringGrid = (Box: any, Text: any, Svg: any, specs: RingSpec[], body: number) => {
+  const { perRow, cell } = ringLayout(specs.length, body)
+  const rows: RingSpec[][] = []
+  for (let i = 0; i < specs.length; i += perRow) rows.push(specs.slice(i, i + perRow))
+  return rows.map((list, r) => (
+    <Box key={`ring-row-${r}`} flexDirection="row" columnGap={1}>
+      {list.map(s => (
+        <Box key={s.key} width={cell} flexDirection="column" alignItems="center">
+          <Svg
+            source={s.used === null ? ringSvg(0, -1, '#888', '', s.tip) : ringSvg(s.used, s.elapsed, s.color, `${fmtPct(s.used)}%`, s.tip)}
+            alt={s.tip}
+            width={40}
+            height={40}
+            isInteractive
+          />
+          <Text size="footnote" weight="semibold">
+            {clip(s.name, cell / 0.86, true)}
+          </Text>
+          {s.lines.map((parts, i) => noteText(Text, parts, `${s.key}-note-${i}`))}
+        </Box>
+      ))}
+    </Box>
+  ))
 }
 
 // 份额条：各段之间留一道缝，每段两头圆
@@ -2320,6 +2479,8 @@ const shareBar = (Text: any, parts: Share[], total: number, cells: number) => {
 
 // 顶部的合计格：金额靠字号突出，不套用单个对话的红黄绿阈值（合计几乎总会超过阈值）；
 // 下面一行写这段时间里有几个对话在花钱，比一个巨大的 token 数有用
+// 详情里的一列 token：上面是名字，下面是数
+// 卡片里排第三层的信息：名字用最小号字，数也是暗的
 const statTile = (Box: any, Text: any, key: string, label: string, usd: number, count: number) => (
   <Box key={key} flexDirection="column" flexGrow={1} borderStyle="round" borderDimColor paddingX={1} paddingY={0}>
     <Text dimColor size="footnote">
@@ -2334,8 +2495,6 @@ const statTile = (Box: any, Text: any, key: string, label: string, usd: number, 
   </Box>
 )
 
-// 详情里的一列 token：上面是名字，下面是数
-// 卡片里排第三层的信息：名字用最小号字，数也是暗的
 const tokenCol = (Box: any, Text: any, label: string, n: number) => (
   <Box key={label} flexDirection="column" flexGrow={1}>
     <Text dimColor size="caption">
@@ -2782,6 +2941,9 @@ export const register: Register = on => {
     }
 
     const external = await read($, externalA)
+    const rings = [...weekly.map(({ l, pace }) => weeklyRing(l, pace, now)), ...external.map((item, i) => externalRing(item, i, now))]
+    const externalAge6 = externalAge(external, now)
+    const externalOld = externalAge6 !== null && externalAge6 > 6 * 3600_000 ? externalAge6 : null
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
     const body = Math.max(20, e.props.bodyColumns ?? 30)
     const cells = Math.max(12, Math.min(60, body - 4))
@@ -2836,15 +2998,28 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" gap={1}>
           {statTile(Box, Text, 'today', '今日', sum.usd.today, rows.filter(r => r.usd.today >= 0.005).length)}
-          {/* 右边那格：有每周额度时写本周期（和下面的进度、走势图同一轮），没有时退回近 7 天 */}
+          {/* 右边那格：有每周额度时写本周期（和下面的圆环、走势图同一轮），没有时退回近 7 天 */}
           {sum.cycleFrom > 0
             ? statTile(Box, Text, 'week', '本周期', sum.usd.cycle, rows.filter(r => r.usd.cycle >= 0.005).length)
             : statTile(Box, Text, 'week', '近 7 天', sum.usd.week, rows.filter(r => r.usd.week >= 0.005).length)}
         </Box>
         {rule('rule-tiles')}
 
+        {/* 桌面：每周窗口和外部工具都画成圆环，排在一个网格里；外部工具的读数旧了（6 小时以上）才在下面提一句 */}
+        {Svg && rings.length > 0 ? (
+          <Box key="rings" flexDirection="column" gap="sm">
+            {ringGrid(Box, Text, Svg, rings, body)}
+            {externalOld !== null ? (
+              <Text size="footnote" color={externalOld > DAY ? 'warning' : undefined} dimColor={externalOld <= DAY}>
+                外部工具读数 {fmtAgo(externalOld)}
+              </Text>
+            ) : null}
+          </Box>
+        ) : null}
+        {Svg && rings.length > 0 ? rule('rule-rings') : null}
+
         {/* 本周期进度：每个每周窗口已用多少、时间过了多少，按现在的速度到重置时大约会到多少 */}
-        {weekly.length > 0 ? (
+        {!Svg && weekly.length > 0 ? (
           <Box key="pace" flexDirection="column" gap="sm">
             {weekly.map(({ l, pace }) => (
               <Box key={`pace-${l.kind}`} flexDirection="column" gap="xs">
@@ -2906,10 +3081,10 @@ export const register: Register = on => {
             ))}
           </Box>
         ) : null}
-        {weekly.length > 0 ? rule('rule-pace') : null}
+        {!Svg && weekly.length > 0 ? rule('rule-pace') : null}
 
-        {external.length > 0 ? externalPanel(Box, Text, Svg, external, now, body, isTerminal) : null}
-        {external.length > 0 ? rule('rule-external') : null}
+        {!Svg && external.length > 0 ? externalPanel(Box, Text, external, now, body) : null}
+        {!Svg && external.length > 0 ? rule('rule-external') : null}
 
         {/* 控制区：四个范围、排序、分组排在一行。桌面端的按钮自带内边距，用小一号的字才放得下；
             面板窄到还放不下时排序和分组另起一行 */}

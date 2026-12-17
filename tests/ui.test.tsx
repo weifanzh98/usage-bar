@@ -1,18 +1,19 @@
 // 面板和输入框上方那一行：显示什么、按了以后变成什么、跨对话的开关怎么同步。
 import { expect, test } from 'claude-code/testing'
 
-import { BAND, PANE, amount, asst, line, start, title, world } from './kit'
+import { paceCells, BAND, PANE, amount, asst, line, start, title, world } from './kit'
 
 const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 const SELF = 'aaaaaaaa-0000-0000-0000-000000000001'
 const HOUR = 3600_000
 
-/** 面板里「本周期进度」那一节画出来的文字（每个窗口一段，连在一起） */
+/** 面板里圆环网格中每周窗口那几格的文字（每格：短名、圆环里的百分比、说明行；连在一起） */
 const paceText = async ($: any) => {
   const ui = await $.ui.mount(PANE)
-  const box = await ui.find({ key: 'pace' })
+  const cells = await paceCells(ui)
   await ui.unmount()
-  return (box?.text ?? '') as string
+  // 每格依次：短名、圆环里的百分比、说明行
+  return cells.map(c => c.name + (c.pct ?? '') + c.lines.join('')).join('')
 }
 const sid = (i: number) => `dddddddd-0000-0000-0000-${String(i).padStart(12, '0')}`
 
@@ -554,24 +555,25 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   w.put('proj-a', `${SELF}.jsonl`, line(asst(SELF, 'm0', NOW - HOUR, { output: 5_000 })))
   await start($, w)
   const ui = await $.ui.mount(PANE)
-  const block = async (kind: string) => {
-    const b = await ui.find({ key: `pace-${kind}` })
-    return { text: b?.text as string, node: b }
-  }
-  const all = await block('seven_day')
-  const fable = await block('seven_day_fable')
-  const opus = await block('seven_day_opus')
-  const nodes = await ui.findAll({})
+  const cells = await paceCells(ui)
   await ui.unmount()
-  expect(all.text).toContain('本周30%')
-  expect(all.text).toContain('按此速度重置时约 60%')
-  expect(fable.text).toContain('Fable80%')
-  expect(fable.text).toContain('约 21小时 用满 · 3天12小时 后重置')
-  expect(opus.text).toContain('Opus5%')
-  expect(opus.text).not.toContain('按此速度')
-  expect(opus.text).not.toContain('用满')
-  const tint = (t: string) => (nodes.find((a: any) => a.type === 'Text' && a.text === t) as any)?.props.color
-  expect([tint('30%'), tint('80%'), tint('5%')]).toEqual(['success', 'error', 'success'])
+  // 桌面端每个窗口一格圆环：百分比和预测写在 Svg 的 alt 里，说明行最多两行（重置倒计时只取最大单位、用满时间）
+  const cell = (kind: string) => cells.find(c => c.key === `pace-${kind}`)!
+  const all = cell('seven_day')
+  const fable = cell('seven_day_fable')
+  const opus = cell('seven_day_opus')
+  expect(cells.map(c => c.key)).toEqual(['pace-seven_day', 'pace-seven_day_fable', 'pace-seven_day_opus'])
+  expect([all.name, all.pct, all.lines]).toEqual(['本周', '30%', ['↻ 3天']])
+  expect(all.alt).toBe('本周，已用 30%，3天12小时 后重置，按此速度重置时约 60%')
+  expect([fable.name, fable.pct, fable.lines]).toEqual(['Fable', '80%', ['↻ 3天', '21小时 用满']])
+  expect(fable.alt).toBe('Fable，已用 80%，3天12小时 后重置，约 21小时 用满')
+  expect([opus.name, opus.pct, opus.lines]).toEqual(['Opus', '5%', ['↻ 6天']])
+  expect(opus.alt).toBe('Opus，已用 5%，6天22小时 后重置')
+  expect(opus.alt).not.toContain('按此速度')
+  expect(opus.alt).not.toContain('用满')
+  // 圆环里百分比的颜色和弧同色：绿、红、绿
+  const tint = (c: { source: string }) => /<text[^>]*fill="(#[0-9A-Fa-f]+)"/.exec(c.source)?.[1]
+  expect([tint(all), tint(fable), tint(opus)]).toEqual(['#57AB5A', '#E5534B', '#57AB5A'])
   // 输入框那一行只有 5 小时和本周
   const band = await $.ui.mount(BAND)
   const text = (await band.findAll({}))[0]?.text as string

@@ -4,7 +4,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { BAND, DAY, PANE, ROOT, asst, line, start, title, world } from './kit'
+import { paceCells, BAND, DAY, PANE, ROOT, asst, line, start, title, world } from './kit'
 
 const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 const SELF = 'aaaaaaaa-0000-0000-0000-000000000001'
@@ -53,12 +53,13 @@ const press = async ($: any, ...keys: string[]) => {
 }
 /** 输入框上方那一行的文字 */
 
-/** 面板里「本周期进度」那一节画出来的文字（每个窗口一段，连在一起） */
+/** 面板里圆环网格中每周窗口那几格的文字（每格：短名、圆环里的百分比、说明行；连在一起） */
 const paceText = async ($: any) => {
   const ui = await $.ui.mount(PANE)
-  const box = await ui.find({ key: 'pace' })
+  const cells = await paceCells(ui)
   await ui.unmount()
-  return (box?.text ?? '') as string
+  // 每格依次：短名、圆环里的百分比、说明行
+  return cells.map(c => c.name + (c.pct ?? '') + c.lines.join('')).join('')
 }
 const bandText = async ($: any) => ((await draw($, BAND))[0]?.text ?? '') as string
 
