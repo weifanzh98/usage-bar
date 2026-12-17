@@ -1744,7 +1744,7 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     return true
   }
 
-  // 排列顺序（12-17 用户：OpenAI 跟 Cursor 调位置、AG 第三方跟 AG Gemini 调位置）：OpenAI、AG 第三方、AG Gemini、Cursor
+  // 排列顺序（12-17 用户：OpenAI 跟 Cursor 调位置；AG 两组调过又调回来，Gemini 在前）：OpenAI、AG Gemini、AG 第三方、Cursor
   const o = data?.openai
   if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
     items.push({
@@ -1771,7 +1771,7 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
       } else entry.short = used
       groups.set(group, entry)
     }
-    const names = [...groups.keys()].sort((x, y) => Number(x === 'gemini') - Number(y === 'gemini'))
+    const names = [...groups.keys()].sort((x, y) => Number(y === 'gemini') - Number(x === 'gemini'))
     for (const group of names) {
       const entry = groups.get(group)!
       if (entry.used === undefined) continue
