@@ -562,7 +562,7 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   const all = cell('seven_day')
   const fable = cell('seven_day_fable')
   const opus = cell('seven_day_opus')
-  expect(cells.map(c => c.key)).toEqual(['pace-seven_day', 'pace-seven_day_fable', 'pace-seven_day_opus'])
+  expect(cells.map(c => c.key)).toEqual(['pace-seven_day_fable', 'pace-seven_day_opus', 'pace-seven_day'])
   expect([all.name, all.pct, all.lines]).toEqual(['本周', '70%', ['↻ 3天']])
   expect(all.alt).toBe('本周，还剩 70%，3天12小时 后重置，按此速度重置时约 60%')
   expect([fable.name, fable.pct, fable.lines]).toEqual(['Fable', '20%', ['↻ 3天', '21小时用满']])

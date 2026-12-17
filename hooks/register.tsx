@@ -2990,7 +2990,9 @@ export const register: Register = on => {
 
     const external = await read($, externalA)
     const claudeEst = await read($, claudeEstA)
-    const rings = [...weekly.map(({ l, pace }) => weeklyRing(l, pace, now, claudeEst)), ...external.map((item, i) => externalRing(item, i, now))]
+    // 圆环里按模型的窗口（Fable）排在本周前面（12-17 用户：「调换下这个 Fable 和本周的位置」）；终端横条照旧本周在前
+    const ringWeekly = [...weekly.filter(({ l }) => l.kind !== 'seven_day'), ...weekly.filter(({ l }) => l.kind === 'seven_day')]
+    const rings = [...ringWeekly.map(({ l, pace }) => weeklyRing(l, pace, now, claudeEst)), ...external.map((item, i) => externalRing(item, i, now))]
     const externalAge6 = externalAge(external, now)
     const externalOld = externalAge6 !== null && externalAge6 > 6 * 3600_000 ? externalAge6 : null
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
