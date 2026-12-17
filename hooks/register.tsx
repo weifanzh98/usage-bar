@@ -142,6 +142,8 @@ const fmtUsd = (usd: number) => {
   return `$${grouped}.${cents}`
 }
 const fmtPct = (p: number) => (p > 0 && p < 1 ? '<1' : `${Math.round(p)}`)
+// 还剩多少（用户 12-17 要百分比一律写还剩的）；用超了的按 0 算，不写负数
+const leftOf = (used: number) => Math.max(0, 100 - used)
 // 带 % 的百分比；算估算的前面加 ≈（和金额的 ≈ 一个意思）
 const pctText = (p: number, isEstimate = false) => `${isEstimate ? '≈' : ''}${fmtPct(p)}%`
 
@@ -2144,9 +2146,11 @@ const previousMonth = (reset: number) => {
   return d.getTime()
 }
 
-// 外部工具的圆环：底圈、已用的一段弧（从正上方顺时针）、时间走到哪的一道短刻度，百分比写在圈里
+// 圆环：底圈、还剩的一段弧（从正上方往左、逆时针）、时间还剩多少的一道短刻度，百分比写在圈里。
+// 用掉的从右边开始扣（用户 12-17：「我觉得应该从右边开始扣」）：弧和刻度照顺时针算好，整组左右翻过来
+// 弧比刻度短，就是额度比时间先用完（用户 12-17：「全部都改为还剩多少，而不是用多少」）
 const RING = 100
-const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip = '') => {
+const ringSvg = (left: number, timeLeft: number, tone: string, label: string, tip = '') => {
   const c = RING / 2
   const r = 40
   const color = TONES[tone] ?? tone
@@ -2154,7 +2158,7 @@ const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip
     const a = f * 2 * Math.PI - Math.PI / 2
     return [c + r * Math.cos(a), c + r * Math.sin(a)]
   }
-  const f = Math.min(1, Math.max(0, used / 100))
+  const f = Math.min(1, Math.max(0, left / 100))
   let arc = ''
   if (f >= 0.999) arc = `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${color}" stroke-width="10"/>`
   else if (f > 0) {
@@ -2162,8 +2166,8 @@ const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip
     arc = `<path d="M ${c} ${c - r} A ${r} ${r} 0 ${f > 0.5 ? 1 : 0} 1 ${f1(x)} ${f1(y)}" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round"/>`
   }
   let tick = ''
-  if (elapsed >= 0) {
-    const a = elapsed * 2 * Math.PI - Math.PI / 2
+  if (timeLeft >= 0) {
+    const a = timeLeft * 2 * Math.PI - Math.PI / 2
     const [x1, y1] = [c + (r - 9) * Math.cos(a), c + (r - 9) * Math.sin(a)]
     const [x2, y2] = [c + (r + 9) * Math.cos(a), c + (r + 9) * Math.sin(a)]
     tick = `<line x1="${f1(x1)}" y1="${f1(y1)}" x2="${f1(x2)}" y2="${f1(y2)}" stroke="#BBB" stroke-width="4" stroke-linecap="round"/>`
@@ -2172,8 +2176,10 @@ const ringSvg = (used: number, elapsed: number, tone: string, label: string, tip
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${RING} ${RING}" width="${RING}" height="${RING}">` +
     (tip ? `<title>${esc(tip)}</title>` : '') +
     `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="#888" stroke-opacity="0.22" stroke-width="10"/>` +
+    `<g transform="translate(${RING} 0) scale(-1 1)">` +
     arc +
     tick +
+    '</g>' +
     `<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-size="${label.length > 4 ? 22 : 28}" font-weight="600" fill="${color}">${esc(label)}</text>` +
     '</svg>'
   )
@@ -2241,6 +2247,11 @@ const externalFacts = (item: ExternalItem, now: number) => {
       notes.push([boldPart(fmtLeftZh(item.reset - now)), { text: ' 后重置' }])
       // 和输入框上方那一行一样，用 ↻ 表示多久后重置
       short.push([{ text: '↻ ' }, boldPart(leftShort(item.reset - now))])
+      // 按现在的速度会在重置前用完的，和本周、Fable 一样多写一行多久用满（圆环下不留空格：最窄 9 格放得下「14小时用满」）
+      if (pace.fullAt > 0) {
+        notes.push([{ text: '约 ' }, boldPart(fmtLeftZh(pace.fullAt - now)), { text: ' 用满' }])
+        short.push([boldPart(leftShort(pace.fullAt - now)), { text: '用满' }])
+      }
     } else color = limitColor(used)
     if (item.kind === 'cursor' && item.cents !== null) {
       const pay = [{ text: '按量 ' }, boldPart(fmtUsd(item.cents / 100), item.cents > 0 ? 'warning' : undefined)]
@@ -2249,9 +2260,9 @@ const externalFacts = (item: ExternalItem, now: number) => {
       if (item.cents > 0) short.push([{ text: '按量 ' }, boldPart(`$${Math.ceil(item.cents / 100)}`, 'warning')])
     }
     if (item.kind === 'antigravity' && item.short !== null) {
-      notes.push([{ text: '5小时 ' }, boldPart(`${fmtPct(item.short)}%`, limitColor(item.short))])
+      notes.push([{ text: '5小时 剩 ' }, boldPart(`${fmtPct(leftOf(item.short))}%`, limitColor(item.short))])
       // 圆环下只在 5 小时窗口用过一半时写
-      if (item.short >= LIMIT_WARN) short.push([{ text: '5h ' }, boldPart(`${fmtPct(item.short)}%`, limitColor(item.short))])
+      if (item.short >= LIMIT_WARN) short.push([{ text: '5h 剩 ' }, boldPart(`${fmtPct(leftOf(item.short))}%`, limitColor(item.short))])
     }
   } else short.push([{ text: '读不到' }])
   return { used, elapsed, color, notes, short }
@@ -2284,7 +2295,7 @@ const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, 
       else if (!fits(note) && note.length === 3) lines.push(note.slice(0, 2), note.slice(2))
       else lines.push(note)
     }
-    const right = item.kind === 'error' ? '读不到' : used === null ? '' : pctText(used, item.estimate)
+    const right = item.kind === 'error' ? '读不到' : used === null ? '' : pctText(leftOf(used), item.estimate)
     const room = body - 1 - cellsOf(right)
     return (
       <Box key={key} flexDirection="column" gap="xs">
@@ -2298,7 +2309,7 @@ const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, 
             </Text>
           )}
         </Box>
-        {used === null ? null : paceMeter(Text, used, elapsed, color, Math.min(64, body))}
+        {used === null ? null : paceMeter(Text, leftOf(used), elapsed < 0 ? -1 : 1 - elapsed, color, Math.min(64, body))}
         {lines.map((parts, i) => noteText(Text, parts, `${key}-note-${i}`))}
       </Box>
     )
@@ -2343,13 +2354,13 @@ const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number, esti
   const color = paceColor(pace.used, pace.elapsed, pace.projected)
   const reset = l.resetsAt ? Date.parse(l.resetsAt) - now : NaN
   const lines: NotePart[][] = []
-  const tip = [name, `已用 ${pctText(pace.used, estimate)}`]
+  const tip = [name, `还剩 ${pctText(leftOf(pace.used), estimate)}`]
   if (isNum(reset)) {
     lines.push([{ text: '↻ ' }, boldPart(leftShort(reset))])
     tip.push(`${fmtLeftZh(reset)} 后重置`)
   }
   if (pace.fullAt > 0) {
-    lines.push([boldPart(leftShort(pace.fullAt - now)), { text: ' 用满' }])
+    lines.push([boldPart(leftShort(pace.fullAt - now)), { text: '用满' }])
     tip.push(`约 ${fmtLeftZh(pace.fullAt - now)} 用满`)
   } else if (pace.projected !== null) tip.push(`按此速度重置时约 ${Math.round(pace.projected)}%`)
   return { key: `pace-${l.kind}`, name, used: pace.used, elapsed: pace.elapsed, color, lines, tip: tip.join('，'), estimate }
@@ -2358,7 +2369,7 @@ const weeklyRing = (l: Limit, pace: ReturnType<typeof paceOf>, now: number, esti
 const externalRing = (item: ExternalItem, index: number, now: number): RingSpec => {
   const { used, elapsed, color, notes, short } = externalFacts(item, now)
   const isEmpty = item.kind === 'error' || used === null
-  const tip = [item.name, isEmpty ? '' : `已用 ${pctText(used!, item.estimate)}`, ...notes.map(n => n.map(p => p.text).join(''))]
+  const tip = [item.name, isEmpty ? '' : `还剩 ${pctText(leftOf(used)!, item.estimate)}`, ...notes.map(n => n.map(p => p.text).join(''))]
   return {
     key: `external-${index}`,
     // 短名：Antigravity 的两组写成 AG
@@ -2389,7 +2400,11 @@ const ringGrid = (Box: any, Text: any, Svg: any, specs: RingSpec[], body: number
       {list.map(s => (
         <Box key={s.key} width={cell} flexDirection="column" alignItems="center">
           <Svg
-            source={s.used === null ? ringSvg(0, -1, '#888', '', s.tip) : ringSvg(s.used, s.elapsed, s.color, pctText(s.used, s.estimate), s.tip)}
+            source={
+              s.used === null
+                ? ringSvg(0, -1, '#888', '', s.tip)
+                : ringSvg(leftOf(s.used), s.elapsed < 0 ? -1 : 1 - s.elapsed, s.color, pctText(leftOf(s.used), s.estimate), s.tip)
+            }
             alt={s.tip}
             width={40}
             height={40}
@@ -2813,16 +2828,16 @@ export const register: Register = on => {
           l.resetsAt && Date.parse(l.resetsAt) <= now ? (
             <Text key={`${l.kind}-${i}`}>
               <Text dimColor>{limitLabel(l.kind)} </Text>
-              {lineMeter(Text, 0, 'inactive', 8)}
+              {lineMeter(Text, 100, 'inactive', 8)}
               <Text dimColor> 已重置</Text>
             </Text>
           ) : (
             <Text key={`${l.kind}-${i}`}>
               <Text dimColor>{limitLabel(l.kind)} </Text>
-              {lineMeter(Text, l.percentUsed, bandLimitColor(l, now), 8)}
+              {lineMeter(Text, leftOf(l.percentUsed), bandLimitColor(l, now), 8)}
               <Text color={bandLimitColor(l, now)} weight="semibold" tabular>
                 {' '}
-                {pctText(l.percentUsed, claudeEst)}
+                {pctText(leftOf(l.percentUsed), claudeEst)}
               </Text>
               {l.resetsAt ? <Text dimColor> ↻ {fmtLeftZh(Date.parse(l.resetsAt) - now)}</Text> : null}
             </Text>
@@ -3048,7 +3063,7 @@ export const register: Register = on => {
                   {/* 时间过了多少看进度条上的竖线，这里只写已用的百分比 */}
                   {pace ? (
                     <Text tabular weight="semibold" color={paceColor(pace.used, pace.elapsed, pace.projected)}>
-                      {pctText(pace.used, claudeEst)}
+                      {pctText(leftOf(pace.used), claudeEst)}
                     </Text>
                   ) : (
                     <Text dimColor>已重置</Text>
@@ -3062,7 +3077,7 @@ export const register: Register = on => {
                       alt={`已用 ${fmtPct(pace.used)}%，时间过了 ${Math.round(pace.elapsed * 100)}%`}
                     />
                   ) : (
-                    paceMeter(Text, pace.used, pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected), cells + 4)
+                    paceMeter(Text, leftOf(pace.used), pace.elapsed < 0 ? -1 : 1 - pace.elapsed, paceColor(pace.used, pace.elapsed, pace.projected), cells + 4)
                   )
                 ) : null}
                 {pace && pace.projected !== null ? (

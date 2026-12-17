@@ -84,11 +84,11 @@ test('没带重置时间的限额读数只在本对话里显示，跟着来源�
   // 网关之类的来源报的额度窗口没有重置时间：先是 120%，额度调高以后降到 5%
   w.state.rateLimits = [{ kind: 'spend_limit', percentUsed: 120 }]
   await start($, w)
-  expect(await bandText($)).toContain('spend_limit ━━━━━━━━ 120%')
+  expect(await bandText($)).toContain('spend_limit ━━━━━━━━ 0%')
   w.state.rateLimits = [{ kind: 'spend_limit', percentUsed: 5 }]
   await w.clock.advance(60_000)
-  expect(await bandText($)).toContain('spend_limit ━━━━━━━━ 5%')
-  // 分不出新旧的读数不进存档：进去了就只升不降，别的对话也跟着卡在 120%
+  expect(await bandText($)).toContain('spend_limit ━━━━━━━━ 95%')
+  // 分不出新旧的读数不进存档：进去了就只升不降，别的对话也跟着卡在已用 120%
   expect(w.store.has('limits')).toBe(false)
 })
 
@@ -111,7 +111,7 @@ test('存档里旧版本留下的没带重置时间的读数不再作数：压�
   await start($, w)
   await w.clock.advance(60_000)
   // 两个窗口都是新读数，照常按 5 小时、本周的顺序排；带时间的那个有倒计时
-  expect(await bandText($)).toContain('5 小时 ━━━━━━━━ 3%本周 ━━━━━━━━ 3% ↻ 6天22小时')
+  expect(await bandText($)).toContain('5 小时 ━━━━━━━━ 97%本周 ━━━━━━━━ 97% ↻ 6天22小时')
   expect((w.store.get('limits') as any).list).toEqual([{ kind: 'seven_day', percentUsed: 3, resetsAt: reset }])
 })
 
@@ -135,9 +135,9 @@ test('手里没带时间的读数只在那种窗口没有还在走的带时间�
   await start($, w)
   await w.clock.advance(60_000)
   const text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 3%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 97%')
   expect(text).not.toContain('已重置')
-  expect(text).toContain('本周 ━━━━━━━━ 40% ↻')
+  expect(text).toContain('本周 ━━━━━━━━ 60% ↻')
   // 存档原样没动：没带时间的读数既没混进去，也没引得谁去改写它
   expect(w.store.get('limits')).toEqual(stored)
 })
@@ -156,8 +156,8 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   await start($, w)
   await w.clock.advance(5_000)
   let text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 0%')
-  expect(await paceText($)).toBe('Opus0%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 100%')
+  expect(await paceText($)).toBe('Opus100%')
   expect(text).not.toContain('已重置')
 
   // 窗口真的开始走了：接口带回新一轮的重置时间（3 分钟问一次）
@@ -165,8 +165,8 @@ test('账号用量接口对还没开始走的窗口答 0%、不给重置时间�
   w.state.plan = { five_hour: { utilization: 2, resets_at: next[0] }, seven_day_opus: { utilization: 1, resets_at: next[1] } }
   await w.clock.advance(240_000)
   text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 2% ↻')
-  expect(await paceText($)).toContain('Opus1%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 98% ↻')
+  expect(await paceText($)).toContain('Opus99%')
   expect((w.store.get('limits') as any).list).toEqual([
     { kind: 'five_hour', percentUsed: 2, resetsAt: next[0] },
     { kind: 'seven_day_opus', percentUsed: 1, resetsAt: next[1] },
@@ -456,9 +456,10 @@ const tints = async ($: any, on: On, percents: number[], outputs: number[], kind
     quota: pane.filter((a: any, i: number) => a.type === 'Text' && (String(a.text).startsWith('周额度') || String(a.text).startsWith('累计≈'))).map((a: any) => `${a.text} ${a.props?.color ?? a.color ?? ''}`.trim()),
   }
 }
-// 没有每周限额（按 API 计费）时：限额低于 50% 绿、50%–80% 黄、80% 以上红；金额不到 $1 不上色、$1 起绿、$10 起黄、$50 起红
+// 显示的是还剩多少（100 − 已用），颜色仍按已用：已用 49.4 / 49.6 / 79.4 / 79.6 显示 51 / 50 / 21 / 20。
+// 没有每周限额（按 API 计费）时：已用低于 50% 绿、50%–80% 黄、80% 以上红；金额不到 $1 不上色、$1 起绿、$10 起黄、$50 起红
 const THREE_TIERS = {
-  limits: ['49% success', '50% warning', '79% warning', '80% error'],
+  limits: ['51% success', '50% warning', '21% warning', '20% error'],
   own: ['≈$50.00 error'],
   // 面板按费用排；整场合计不上色
   amounts: ['≈$50.00 error', '≈$49.99 warning', '≈$10.00 warning', '≈$9.99 success'],
@@ -478,8 +479,8 @@ test('有每周限额时金额按占周额度多少分四档：不到 1% 白、1
   expect(v.own).toEqual(['≈$10.00 warning'])
   // 展开的本对话：合计的金额和周额度 10% 同一套颜色：黄
   expect(v.quota).toEqual(['累计≈$10.00 warning', '周额度 10% warning'])
-  // 本周 20%、时间过了 98%：节奏很慢，绿
-  expect(v.limits).toEqual(['20% success'])
+  // 本周还剩 80%（已用 20%）、时间过了 98%：节奏很慢，绿
+  expect(v.limits).toEqual(['80% success'])
 })
 
 // ───────── 截成半个的表情 ─────────

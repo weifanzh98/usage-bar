@@ -178,8 +178,8 @@ test('输入框上方那一行：限额、本对话、今日合计，数字和�
   const all = await band.findAll({})
   await band.unmount()
   const text = all[0]?.text as string
-  expect(text).toContain('5 小时 ━━━━━━━━ <1%')
-  expect(text).toContain('本周 ━━━━━━━━ 82% ↻ 1天2小时')
+  expect(text).toContain('5 小时 ━━━━━━━━ 100%')
+  expect(text).toContain('本周 ━━━━━━━━ 18% ↻ 1天2小时')
   // 按模型的窗口不放在这一行，在面板的本周期进度里；已经过了重置时间的不再显示旧百分比
   expect(text).not.toContain('Fable')
   expect(await paceText($)).toContain('Fable已重置')
@@ -308,7 +308,7 @@ test('限额读数在对话之间共享：取更新的那份，闲着的对话�
   w.store.set('limits', { at: NOW - 1000, list: [{ kind: 'seven_day', percentUsed: 15, resetsAt: reset }] })
   w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 4, resetsAt: reset }]
   await start($, w)
-  expect(await bandText()).toContain('本周 ━━━━━━━━ 15%')
+  expect(await bandText()).toContain('本周 ━━━━━━━━ 85%')
   expect(stored()).toEqual([{ kind: 'seven_day', percentUsed: 15, resetsAt: reset }])
 
   // 别的对话又报了更高的读数（重置时间差了几百毫秒，还是同一个窗口）：这边 5 秒内跟上
@@ -317,7 +317,7 @@ test('限额读数在对话之间共享：取更新的那份，闲着的对话�
     list: [{ kind: 'seven_day', percentUsed: 80, resetsAt: new Date(NOW + 5 * HOUR + 400).toISOString() }],
   })
   await w.clock.advance(5_000)
-  expect(await bandText()).toContain('本周 ━━━━━━━━ 80%')
+  expect(await bandText()).toContain('本周 ━━━━━━━━ 20%')
   await w.clock.advance(120_000)
   expect(stored()[0].percentUsed).toBe(80)
 
@@ -331,13 +331,13 @@ test('限额读数在对话之间共享：取更新的那份，闲着的对话�
     ['five_hour', 12],
     ['seven_day', 83],
   ])
-  expect(await bandText()).toContain('5 小时 ━━━━━━━━ 12%')
+  expect(await bandText()).toContain('5 小时 ━━━━━━━━ 88%')
 
   // 窗口重置后的新读数百分比更低、重置时间更晚：以新窗口为准
   const nextReset = new Date(NOW + 7 * 24 * HOUR).toISOString()
   w.store.set('limits', { at: w.clock.now(), list: [{ kind: 'seven_day', percentUsed: 2, resetsAt: nextReset }] })
   await w.clock.advance(5_000)
-  expect(await bandText()).toContain('本周 ━━━━━━━━ 2%')
+  expect(await bandText()).toContain('本周 ━━━━━━━━ 98%')
   // 这边手里那份旧窗口的 83% 也不会再把它盖回去
   await w.clock.advance(120_000)
   expect(stored().find((l: any) => l.kind === 'seven_day').percentUsed).toBe(2)
@@ -516,13 +516,13 @@ test('按模型的每周限额：用引擎代持的凭证问账号用量接口�
   const band = await $.ui.mount(BAND)
   const text = (await band.findAll({}))[0]?.text as string
   await band.unmount()
-  expect(text).toContain('5 小时 ━━━━━━━━ 12%')
-  expect(text).toContain('本周 ━━━━━━━━ 27%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 88%')
+  expect(text).toContain('本周 ━━━━━━━━ 73%')
   // 按模型的窗口在面板里
   expect(text).not.toContain('Fable')
   const pace = await paceText($)
-  expect(pace).toContain('Opus53%')
-  expect(pace).toContain('Fable61%')
+  expect(pace).toContain('Opus47%')
+  expect(pace).toContain('Fable39%')
   expect(text + pace).not.toContain('mystery')
   expect(text).not.toContain('extra')
   // 只发给 Anthropic 自己的域名，带的是引擎给的凭证句柄
@@ -563,12 +563,12 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   const fable = cell('seven_day_fable')
   const opus = cell('seven_day_opus')
   expect(cells.map(c => c.key)).toEqual(['pace-seven_day', 'pace-seven_day_fable', 'pace-seven_day_opus'])
-  expect([all.name, all.pct, all.lines]).toEqual(['本周', '30%', ['↻ 3天']])
-  expect(all.alt).toBe('本周，已用 30%，3天12小时 后重置，按此速度重置时约 60%')
-  expect([fable.name, fable.pct, fable.lines]).toEqual(['Fable', '80%', ['↻ 3天', '21小时 用满']])
-  expect(fable.alt).toBe('Fable，已用 80%，3天12小时 后重置，约 21小时 用满')
-  expect([opus.name, opus.pct, opus.lines]).toEqual(['Opus', '5%', ['↻ 6天']])
-  expect(opus.alt).toBe('Opus，已用 5%，6天22小时 后重置')
+  expect([all.name, all.pct, all.lines]).toEqual(['本周', '70%', ['↻ 3天']])
+  expect(all.alt).toBe('本周，还剩 70%，3天12小时 后重置，按此速度重置时约 60%')
+  expect([fable.name, fable.pct, fable.lines]).toEqual(['Fable', '20%', ['↻ 3天', '21小时用满']])
+  expect(fable.alt).toBe('Fable，还剩 20%，3天12小时 后重置，约 21小时 用满')
+  expect([opus.name, opus.pct, opus.lines]).toEqual(['Opus', '95%', ['↻ 6天']])
+  expect(opus.alt).toBe('Opus，还剩 95%，6天22小时 后重置')
   expect(opus.alt).not.toContain('按此速度')
   expect(opus.alt).not.toContain('用满')
   // 圆环里百分比的颜色和弧同色：绿、红、绿
@@ -578,7 +578,7 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   const band = await $.ui.mount(BAND)
   const text = (await band.findAll({}))[0]?.text as string
   await band.unmount()
-  expect(text).toContain('本周 ━━━━━━━━ 30%')
+  expect(text).toContain('本周 ━━━━━━━━ 70%')
   expect(text).not.toContain('Fable')
   expect(text).not.toContain('Opus')
 })

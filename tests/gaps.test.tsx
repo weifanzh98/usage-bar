@@ -472,7 +472,7 @@ test('引擎推来新的用量（session.measure）：那一行马上换成新�
     changed: ['context', 'rateLimits', 'cost'],
   })
   const text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 42% ↻ 1小时59分')
+  expect(text).toContain('5 小时 ━━━━━━━━ 58% ↻ 1小时59分')
   expect(text).toContain('本对话 ≈$4.20')
   expect(text).not.toContain('等待首次响应')
   expect((w.store.get('limits') as any).list).toEqual([{ kind: 'five_hour', percentUsed: 42, resetsAt }])
@@ -544,7 +544,7 @@ test('$.state 被清空（/clear 之后）：5 秒内把限额、费用、各对
   await start($, w)
   const filled = async () => {
     const text = await bandText($)
-    expect(text).toContain('5 小时 ━━━━━━━━ 33%')
+    expect(text).toContain('5 小时 ━━━━━━━━ 67%')
     expect(text).toContain('本对话 ≈$1.50')
     expect((await paneRow($, OTHER)).usd).toBe(1)
   }
@@ -581,7 +581,7 @@ test('限额窗口过了重置时间：一周以内的显示“已重置”，�
   })
   await start($, w)
   let text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 10%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 90%')
   expect(text).toContain('本周 ━━━━━━━━ 已重置')
   expect(text).not.toContain('Opus')
   expect((w.store.get('limits') as any).list.map((l: any) => l.kind)).toEqual(['five_hour', 'seven_day'])
@@ -589,7 +589,7 @@ test('限额窗口过了重置时间：一周以内的显示“已重置”，�
   // 再过一分多钟，“本周”那个窗口也满一周了
   await w.clock.advance(65_000)
   text = await bandText($)
-  expect(text).toContain('5 小时 ━━━━━━━━ 10%')
+  expect(text).toContain('5 小时 ━━━━━━━━ 90%')
   expect(text).not.toContain('本周')
   expect((w.store.get('limits') as any).list.map((l: any) => l.kind)).toEqual(['five_hour'])
 })
