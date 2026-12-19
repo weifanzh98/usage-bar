@@ -582,3 +582,35 @@ test('面板里的本周期进度：已用对比时间过了多少；满一天�
   expect(text).not.toContain('Fable')
   expect(text).not.toContain('Opus')
 })
+
+test('用量接口问不到超过 15 分钟：圆环网格下面写「Claude 限额读数 N 分钟前：原因」，黄色；问到了自动消失', async ($, on) => {
+  const w = world(on, { now: NOW, self: SELF })
+  const reset = new Date(NOW + 30 * HOUR).toISOString()
+  w.state.rateLimits = [{ kind: 'seven_day', percentUsed: 26, resetsAt: reset }]
+  w.state.plan = { limits: [{ kind: 'weekly_scoped', group: 'weekly', percent: 61, resets_at: reset, scope: { model: { id: null, display_name: 'Fable' }, surface: null } }] }
+  await start($, w)
+  const notes = async (surface: any = 'desktop') => {
+    const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, placement: 'dock', bodyColumns: 44 } })
+    const all: any[] = await ui.findAll({})
+    await ui.unmount()
+    const flat = (n: any): string => typeof n === 'string' ? n : (n?.children ?? []).map(flat).join('')
+    const box = all.find(a => a.key === (surface === 'terminal' ? 'pace' : 'rings'))
+    return (box?.children ?? []).filter((c: any) => c.type === 'Text').map((c: any) => [flat(c), c.props.color ?? 'dim'])
+  }
+  expect(await notes()).toEqual([])
+  // 断网：旧数留着，14 分钟时还不提
+  w.state.planStatus = 'throw'
+  await w.clock.advance(14 * 60_000)
+  expect(await notes()).toEqual([])
+  await w.clock.advance(3 * 60_000)
+  expect(await notes()).toEqual([['Claude 限额读数 17 分钟前：问不到用量接口（断网或超时）', 'warning']])
+  expect((await notes('terminal'))).toEqual([['Claude 限额读数 17 分钟前：问不到用量接口（断网或超时）', 'warning']])
+  // 接口回错误码：原因跟着变
+  w.state.planStatus = 503
+  await w.clock.advance(3 * 60_000)
+  expect((await notes())[0]?.[0]).toBe('Claude 限额读数 20 分钟前：用量接口回了 503')
+  // 恢复：这一行消失
+  w.state.planStatus = 200
+  await w.clock.advance(3 * 60_000)
+  expect(await notes()).toEqual([])
+})

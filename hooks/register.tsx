@@ -83,6 +83,7 @@ const viewA = atom(
 )
 const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-4' })
 const externalFetchA = atom({ plugin: 'usage-bar', key: 'externalFetchError' } as const, null as string | null)
+const claudeFetchA = atom({ plugin: 'usage-bar', key: 'claudeFetch' } as const, { okAt: 0, error: null as string | null })
 // Claude 的限额百分比算不算估算（usage-bar-estimates.json 的 claude-limits）
 const claudeEstA = atom({ plugin: 'usage-bar', key: 'claudeEstimate' } as const, false)
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
@@ -1679,11 +1680,31 @@ async function fetchPlan($: EngineInterface) {
     // 先占位，别的对话这 3 分钟里就不会再去问
     await $.store.set('planAt', now)
     const auth = await $.session.authorize()
-    if (!auth?.handle) return
-    const res = await $.http.fetch(PLAN_URL, { auth: auth.handle, headers: { 'anthropic-beta': 'oauth-2025-04-20' } })
-    if (!res.ok) return
-    const body: unknown = JSON.parse(res.text)
-    if (!body || typeof body !== 'object') return
+    if (!auth?.handle) {
+      await notePlanFetch($, null, '没有登录凭证')
+      return
+    }
+    let res: Awaited<ReturnType<typeof $.http.fetch>>
+    try {
+      res = await $.http.fetch(PLAN_URL, { auth: auth.handle, headers: { 'anthropic-beta': 'oauth-2025-04-20' } })
+    } catch {
+      await notePlanFetch($, null, '问不到用量接口（断网或超时）')
+      return
+    }
+    if (!res.ok) {
+      await notePlanFetch($, null, `用量接口回了 ${res.status}`)
+      return
+    }
+    let body: unknown = null
+    try {
+      body = JSON.parse(res.text)
+    } catch {
+      body = null
+    }
+    if (!body || typeof body !== 'object') {
+      await notePlanFetch($, null, '用量接口回的内容读不懂')
+      return
+    }
     const list: unknown[] = []
     for (const kind of Object.keys(body)) {
       const w = (body as Record<string, any>)[kind]
@@ -1711,10 +1732,35 @@ async function fetchPlan($: EngineInterface) {
     }
     planLimits = cleanLimits(list)
     if (planLimits.length > 0) await shareLimits($)
+    await notePlanFetch($, now, null)
   } catch {
     // 问不到就用引擎报的那一个窗口，下次再试
   }
 }
+
+// 用量接口问得怎么样：问到了记时间、清掉原因；没问到只记原因，时间留着上一次问到的。
+// 存在全局存档里，几个对话谁问的都算；面板每分钟读一次（见 claudeFetchOf）
+async function notePlanFetch($: EngineInterface, okAt: number | null, error: string | null) {
+  try {
+    if (okAt !== null) await $.store.set('planOkAt', okAt)
+    await $.store.set('planError', error)
+  } catch {
+    // 存不了就下次再记
+  }
+}
+async function claudeFetchOf($: EngineInterface) {
+  const okAt = await $.store.get('planOkAt')
+  const error = await $.store.get('planError')
+  return { okAt: isNum(okAt) ? okAt : 0, error: typeof error === 'string' && error ? error : null }
+}
+
+// Fable、本周圆环靠用量接口：读数超过 15 分钟没更新，写一行「Claude 限额读数 N 分钟前：原因」，黄色；
+// 问到了自动消失（总管理 12-19 定，和外部工具那行同一种写法）。从没问到过的（比如没有登录凭证）不提
+const CLAUDE_STALE = 15 * 60_000
+const claudeNote = (fetch: { okAt: number; error: string | null }, now: number) =>
+  fetch.okAt > 0 && now - fetch.okAt > CLAUDE_STALE
+    ? [{ key: 'claude-note', text: `Claude 限额读数 ${fmtAgo(now - fetch.okAt)}：${fetch.error ?? '还没问到新的'}`, isWarn: true }]
+    : []
 
 // 引擎报来一份读数：和上次报的不一样才需要重新汇总
 async function noteLimits($: EngineInterface, list: unknown) {
@@ -2811,6 +2857,8 @@ export const register: Register = on => {
         await noteLimits($, u.rateLimits)
         await noteContext($, u.context)
         await fetchPlan($)
+        const fetch = await claudeFetchOf($)
+        if (JSON.stringify(fetch) !== JSON.stringify(await read($, claudeFetchA))) await update($, claudeFetchA, () => fetch)
         // 本对话的费用动了（长回合进行中）：让面板和这一行跟上
         if (usd !== null && scannedLive >= 0 && Math.abs(usd - scannedLive) >= 0.01) void scan($)
       } catch {
@@ -3106,6 +3154,7 @@ export const register: Register = on => {
     const rings = [...ringWeekly.map(({ l, pace }) => weeklyRing(l, pace, now, claudeEst)), ...external.map((item, i) => externalRing(item, i, now))]
     const externalFetchError = await read($, externalFetchA)
     const externalNoteList = externalNotes(external, externalFetchError, now)
+    const claudeNoteList = weekly.length > 0 ? claudeNote(await read($, claudeFetchA), now) : []
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
     const body = Math.max(20, e.props.bodyColumns ?? 30)
     const cells = Math.max(12, Math.min(60, body - 4))
@@ -3167,10 +3216,11 @@ export const register: Register = on => {
         </Box>
         {rule('rule-tiles')}
 
-        {/* 桌面：每周窗口和外部工具都画成圆环，排在一个网格里；外部工具的读数旧了（6 小时以上）才在下面提一句 */}
+        {/* 桌面：每周窗口和外部工具都画成圆环，排在一个网格里；Claude 限额读数旧过 15 分钟、外部工具旧过 2 小时，在下面写为什么 */}
         {Svg && rings.length > 0 ? (
           <Box key="rings" flexDirection="column" gap="sm">
             {ringGrid(Box, Text, Svg, rings, body)}
+            {externalNoteTexts(Text, claudeNoteList)}
             {externalNoteTexts(Text, externalNoteList)}
           </Box>
         ) : null}
@@ -3237,6 +3287,7 @@ export const register: Register = on => {
                 ) : null}
               </Box>
             ))}
+            {externalNoteTexts(Text, claudeNoteList)}
           </Box>
         ) : null}
         {!Svg && weekly.length > 0 ? rule('rule-pace') : null}

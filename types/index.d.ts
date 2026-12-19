@@ -95,6 +95,8 @@ declare module 'claude-code' {
       claudeEstimate: boolean
       /** 外部读数文件整份取不到的原因（fetchError），没有就是 null */
       externalFetchError: string | null
+      /** 账号用量接口（Fable、本周圆环的来源）最后一次问到的时间（0 表示从没问到过）和最近一次没问到的原因 */
+      claudeFetch: { okAt: number; error: string | null }
       history: Shaped<HistCycle[]>
     }
   }

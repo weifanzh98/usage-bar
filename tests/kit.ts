@@ -116,12 +116,15 @@ export const world = (on: On, opts: { now: number; self: string; selfDir?: strin
     localAppData: undefined as string | undefined,
     /** 账号用量接口的应答；null 表示没有登录凭证 */
     plan: null as Record<string, unknown> | null,
+    /** 账号用量接口：回什么状态码；'throw' 表示请求本身失败（断网） */
+    planStatus: 200 as number | 'throw',
   }
   const fetches: { url: string; auth: unknown; headers: unknown }[] = []
   on('session.authorize', () => ({ value: (state.plan ? { handle: 'handle-1', kind: 'oauth' } : null) as never }))
   on('http.fetch', (_, e) => {
     fetches.push({ url: e.url, auth: e.init?.auth, headers: e.init?.headers })
-    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(state.plan) } as never }
+    if (state.planStatus === 'throw') throw new Error('network down')
+    return { value: { status: state.planStatus, ok: state.planStatus < 400, headers: {}, text: JSON.stringify(state.plan) } as never }
   })
   const clock = mock.clock(on, { now: opts.now })
 
