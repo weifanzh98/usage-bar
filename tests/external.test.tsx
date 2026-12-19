@@ -59,10 +59,11 @@ const look = async ($: any, surface = 'desktop', bodyColumns = 44, placement = '
   const tone = (i: number) => TONE_OF[/<text[^>]*fill="(#[0-9A-Fa-f]+)"/.exec(meter(i)?.props.source ?? '')?.[1] ?? '']
   const ringText = (i: number) => /<text[^>]*>([^<]*)<\/text>/.exec(meter(i)?.props.source ?? '')?.[1]
   const texts = (text: string) => items.flatMap(walk).filter(a => a.type === 'Text' && flat(a) === text)
-  /** rings 里网格下面的“外部工具读数 N 小时前”（读数超过 6 小时才有） */
-  const footnote = byKey('rings')?.children.find((c: any) => c.type === 'Text' && flat(c).startsWith('外部工具读数'))
+  /** 网格下面（终端：外部工具那块最后）说读数为什么旧的几行（超过 2 小时才有）；Text 没有 key，按位置取 */
+  const footnotes: any[] = (byKey('rings') ?? byKey('external'))?.children.filter((c: any) => c.type === 'Text') ?? []
+  const footnote = footnotes[0]
   return {
-    all, byKey, meter, texts, footnote, cellOf, names, lines, alts, tone, ringText,
+    all, byKey, meter, texts, footnote, footnotes, cellOf, names, lines, alts, tone, ringText,
     has: (text: string) => all.some(a => a.text?.includes(text)),
     heads: all.filter(a => /^external-\d+-head$/.test(a.key)).map(a => a.children.map(flat)),
     notes: items.flatMap(a => a.children.filter((c: any) => c.type === 'Text' && !isBar(c)).map(flat)),
@@ -127,14 +128,15 @@ test('样例的四项按顺序显示，标题用最早的读数，只有前三�
   expect((await look($, 'desktop', 30, 'widget')).has('外部工具')).toBe(false)
 })
 
-test('错误只占一行，不回显错误内容；没额度时只报已花金额', async ($, on) => {
-  const w = setup(on, { cursor: { ...sample.cursor, error: '不可公开' }, openai: { spentUsd: 4 } })
+test('读失败又没有旧数：整格写读不到，原因写在网格下面；没额度时只报已花金额', async ($, on) => {
+  const w = setup(on, { cursor: { error: '读余量超时' }, openai: { spentUsd: 4 } })
   await start($, w)
   const v = await look($)
   expect(v.names).toEqual(['OpenAI', 'Cursor'])
   expect(v.lines).toEqual([['已花 $4'], ['读不到']])
   expect(v.alts()).toEqual(['OpenAI，已花 $4.00', 'Cursor'])
-  expect(v.has('不可公开')).toBe(false)
+  expect(flat(v.footnote)).toBe('Cursor：读余量超时')
+  expect(v.footnote.props.color).toBe('warning')
   // 两个圆环都是空的：没有弧、没有百分比
   for (const i of [0, 1]) {
     expect(v.meter(i).props.source.includes('<path')).toBe(false)
@@ -163,7 +165,8 @@ test('有按量费才写上限，旧读数和按量费变黄；未知组排在 G
   expect(v.alts()[0]).toBe('Antigravity Gemini，还剩 9%，19小时02分 后重置，约 14小时43分 用满')
   expect(v.alts()[1]).toBe('Antigravity other，还剩 60%')
   // 读数是 1 天前的：网格下面的提示用 warning 色（不是暗色）；按量费（$1.25 向上取整成 $2）也是 warning
-  expect(flat(v.footnote)).toBe('外部工具读数 1 天前')
+  // 只有 AG 的读数旧（Cursor 是新的）：一家一行，AG 两组算一家
+  expect(v.footnotes.map(flat)).toEqual(['AG 读数 1 天前'])
   expect(v.footnote.props.color).toBe('warning')
   expect(!!v.footnote.props.dimColor).toBe(false)
   expect(v.texts('$2')[0].props.color).toBe('warning')
@@ -294,8 +297,8 @@ test(`desktop 的圆环网格（${label}）：每格短名和说明行估宽不�
 })
 }
 
-for (const [hours, text, color] of [[5, undefined, undefined], [7, '外部工具读数 7 小时前', undefined], [30, '外部工具读数 1 天前', 'warning']] as const) {
-test(`外部工具的读数过了 ${hours} 小时：${text ? `圆环网格下面多一行“${text}”${color ? '，warning 色' : ''}` : '不到 6 小时，网格下面不提'}`, async ($, on) => {
+for (const [hours, text, color] of [[1, undefined, undefined], [3, '外部工具读数 3 小时前', undefined], [30, '外部工具读数 1 天前', 'warning']] as const) {
+test(`外部工具的读数过了 ${hours} 小时：${text ? `圆环网格下面多一行“${text}”${color ? '，warning 色' : ''}` : '不到 2 小时，网格下面不提'}`, async ($, on) => {
   // 最早的读数是 20:09:30，现在是它之后 hours 小时多一点
   const w = world(on, { now: NOW + hours * 3600_000, self: 'aaaaaaaa-0000-0000-0000-000000000001' })
   w.putAbsolute(FILE, JSON.stringify(sample))
@@ -304,8 +307,9 @@ test(`外部工具的读数过了 ${hours} 小时：${text ? `圆环网格下面
   const v = await look($)
   expect(v.footnote && flat(v.footnote)).toBe(text)
   expect(v.footnote?.props.color).toBe(color)
-  // 终端没有这一行（它有自己的标题行写读数多旧）
-  expect((await look($, 'terminal')).footnote).toBeUndefined()
+  // 终端在外部工具那块最后写同一行
+  const t = await look($, 'terminal')
+  expect(t.footnote && flat(t.footnote)).toBe(text)
 })
 }
 
@@ -461,4 +465,78 @@ test('cursor 关了按量但关之前花过：圆环下「按量 $N」仍是黄�
   const w = setup(on, pay({ mode: 'disabled', usedCents: 250, limitCents: null }))
   await start($, w)
   expect((await look($)).texts('$3')[0].props.color).toBe('warning')
+})
+
+test('整份取不到（fetchError）：网格下面写原因，旧数字照留', async ($, on) => {
+  const w = world(on, { now: NOW + 3 * 3600_000, self: 'aaaaaaaa-0000-0000-0000-000000000001' })
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, fetchError: '台式连不上（关机、睡眠或断网）' }))
+  await start($, w)
+  const v = await look($)
+  expect(v.names).toEqual(['OpenAI', 'AG Gemini', 'AG 第三方', 'Cursor'])
+  expect(v.footnotes.map(flat)).toEqual(['外部工具读数 3 小时前：台式连不上（关机、睡眠或断网）'])
+  expect(v.footnote.props.color).toBe('warning')
+  const t = await look($, 'terminal')
+  expect(t.footnotes.map(flat)).toEqual(['外部工具读数 3 小时前：台式连不上（关机、睡眠或断网）'])
+})
+
+test('读数还新时 fetchError 不提；某一家读失败但留着旧数：数照常显示，超过 2 小时才写那一家的原因', async ($, on) => {
+  const old = new Date(NOW - 3 * 3600_000).toISOString()
+  const w = setup(on, { ...sample, cursor: { ...sample.cursor, readAt: old, error: '读余量超时', triedAt: sample.cursor.readAt } })
+  await start($, w)
+  const v = await look($)
+  expect(v.names).toEqual(['OpenAI', 'AG Gemini', 'AG 第三方', 'Cursor'])
+  expect(v.ringText(3)).toBe('74%')
+  expect(v.footnotes.map(flat)).toEqual(['Cursor 读数 3 小时前：读余量超时'])
+  expect(v.footnote.props.color).toBe('warning')
+
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, fetchError: '台式连不上（关机、睡眠或断网）' }))
+  await w.clock.advance(60_000)
+  expect((await look($)).footnotes).toEqual([])
+})
+
+test('重置时间已经过了、新读数还没到：圈下写已重置，不写 ↻ 0分钟', async ($, on) => {
+  const w = world(on, { now: Date.parse('2026-12-18T16:00:00Z'), self: 'aaaaaaaa-0000-0000-0000-000000000001' })
+  w.putAbsolute(FILE, JSON.stringify(sample))
+  await start($, w)
+  const v = await look($)
+  expect(v.lines[1]).toEqual(['已重置'])
+  expect(v.lines[2]).toEqual(['已重置'])
+  expect(v.alts()[1]).toContain('已重置，等下次读数')
+  expect(v.has('0分钟')).toBe(false)
+})
+
+test('面板开着时取回外部读数：fetchedAt 旧了才跑 usage-bar-external-refresh.json 里的命令，10 分钟内不重跑，没有这个文件就不跑', async ($, on) => {
+  const runs: string[][] = []
+  on('process.run', (_, e: any) => {
+    runs.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '' } as never }
+  })
+  const REFRESH = FILE.replace('usage-bar-external.json', 'usage-bar-external-refresh.json')
+  const w = setup(on, { ...sample, fetchedAt: new Date(NOW - 2 * 3600_000).toISOString() })
+  w.store.set('pane', 'full')
+  await start($, w)
+  await w.clock.advance(60_000)
+  expect(runs).toEqual([])
+  w.putAbsolute(REFRESH, JSON.stringify({ argv: ['bash', 'export.sh'] }))
+  await w.clock.advance(60_000)
+  expect(runs).toEqual([['bash', 'export.sh']])
+  await w.clock.advance(5 * 60_000)
+  expect(runs.length).toBe(1)
+  // 有窗口过了重置时间、但文件 10 分钟内刚取过（别的对话取的）：不跑
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, cursor: { ...sample.cursor, resetsAt: new Date(NOW).toISOString() }, fetchedAt: new Date(NOW + 8 * 60_000).toISOString() }))
+  await w.clock.advance(6 * 60_000)
+  expect(runs.length).toBe(1)
+  // 同样过了重置、文件已经旧过 10 分钟：跑
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, cursor: { ...sample.cursor, resetsAt: new Date(NOW).toISOString() }, fetchedAt: new Date(NOW - 15 * 60_000).toISOString() }))
+  await w.clock.advance(60_000)
+  expect(runs.length).toBe(2)
+  // 取回后文件是新的：过了 10 分钟也不再跑
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, fetchedAt: new Date(NOW + 13 * 60_000).toISOString() }))
+  await w.clock.advance(10 * 60_000)
+  expect(runs.length).toBe(2)
+  // 面板关了：再旧也不跑
+  w.store.set('pane', 'off')
+  w.putAbsolute(FILE, JSON.stringify({ ...sample, fetchedAt: new Date(NOW - 5 * 3600_000).toISOString() }))
+  await w.clock.advance(20 * 60_000)
+  expect(runs.length).toBe(2)
 })

@@ -1,6 +1,7 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 /** estimate：这个数算估算，界面上带 ≈（哪些算，由 usage-bar-estimates.json 定） */
-export type ExternalItem = { name: string; readAt: number | null; estimate: boolean } & (
+/** error：最近一次读失败的原因（写这个文件的程序给的大白话）；读失败时数字是上一次读成功的 */
+export type ExternalItem = { name: string; readAt: number | null; estimate: boolean; error: string | null } & (
   | { kind: 'error' }
   | { kind: 'cursor'; used: number; reset: number | null; cents: number | null; limit: number | null; payOff: boolean }
   | { kind: 'antigravity'; used: number; reset: number | null; short: number | null }
@@ -92,6 +93,8 @@ declare module 'claude-code' {
       view: Shaped<View>
       external: Shaped<ExternalItem[]>
       claudeEstimate: boolean
+      /** 外部读数文件整份取不到的原因（fetchError），没有就是 null */
+      externalFetchError: string | null
       history: Shaped<HistCycle[]>
     }
   }

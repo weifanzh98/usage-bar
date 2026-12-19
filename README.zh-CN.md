@@ -130,15 +130,17 @@
 }
 ```
 
-每一样都可以缺；某一样写 `{ "error": "…" }` 时显示「读不到」。`lagging` 为真表示花费数可能滞后，剩余写成「剩约」。只写日期的到期日算到那天本地时间结束。
+每一样都可以缺。某一样带 `error`（一句大白话的原因）时：还有数字的照常显示，没有数字的显示「读不到」。顶层可以有 `fetchedAt`（这份文件取回的时间）和 `fetchError`（整份取不到的原因）。哪一样的 `readAt` 超过 2 小时，网格下面写一行为什么旧：先写 `fetchError`，没有就写那一样的 `error`，都没有就写读数多久前。重置时间已经过了、新读数还没到的窗口，圈下写「已重置」。`lagging` 为真表示花费数可能滞后，剩余写成「剩约」。只写日期的到期日算到那天本地时间结束。
 
 另有一个可选文件 `~/.claude/usage-bar-estimates.json`，标明哪些数算估算，比如 `{"claude-limits": false, "cursor": false, "antigravity": false, "openai": true}`。为 true 的那几项，百分比和金额前面带 ≈。没有这个文件时，只有带 `lagging` 的 OpenAI 算估算。按标价算出来的 Claude 美元费用本来就一律带 ≈。
+
+想让面板自己把这个文件取回来，可以再放一个 `~/.claude/usage-bar-external-refresh.json`：`{"argv": ["程序", "参数", …]}`。面板开着时，`fetchedAt` 超过 1 小时、或者有窗口已经过了重置时间，mod 就在后台跑一次这条命令（同一个进程 10 分钟内最多一次，不卡界面），跑完重读文件。没有这个文件就不跑。
 
 ## 隐私和联网
 
 - 对话记录只读用量信息：模型、token 数、时间、工作文件夹、标题。读到的对话内容只有第一句提问的开头：对话没有标题时，保留最多 40 个字当标题。
 - 每个对话的统计摘要、设置、走势图用的读数，都存在 mod 自己的存档文件里（`~/.claude/plugins/store/`），不写别的文件。
-- 另外只读一个可选文件 `~/.claude/usage-bar-external.json`（见「外部工具」），不读里面没用到的字段。
+- 另外只读两个可选文件 `~/.claude/usage-bar-external.json`、`usage-bar-estimates.json`（见「外部工具」），不读里面没用到的字段。放了 `usage-bar-external-refresh.json` 的，会按上面说的时机跑里面写的那条命令；这是 mod 唯一会起的程序。
 - **只有一个网络请求**：`GET https://api.anthropic.com/api/oauth/usage`，用来拿按模型的每周窗口。它通过引擎代持的登录凭证发出：mod 看不到凭证本身，引擎也只肯把它发给 Anthropic 的域名。所有打开的会话合起来最多每 3 分钟一次。没有别的请求，不上报任何数据。
 
 ## 局限

@@ -81,7 +81,8 @@ const viewA = atom(
   // limit 的含义改过（0 = 自动折叠）：换标签，丢掉旧版本存下的 limit
   { shape: 'view-3' },
 )
-const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-3' })
+const externalA = atom({ plugin: 'usage-bar', key: 'external' } as const, [] as ExternalItem[], { shape: 'external-4' })
+const externalFetchA = atom({ plugin: 'usage-bar', key: 'externalFetchError' } as const, null as string | null)
 // Claude 的限额百分比算不算估算（usage-bar-estimates.json 的 claude-limits）
 const claudeEstA = atom({ plugin: 'usage-bar', key: 'claudeEstimate' } as const, false)
 const historyA = atom({ plugin: 'usage-bar', key: 'history' } as const, [] as HistCycle[], { shape: 'history-1' })
@@ -1738,17 +1739,23 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
     const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null
     return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + offset).getTime() : null
   }
-  const failed = (name: string, value: any) => {
-    if (typeof value?.error !== 'string') return false
-    items.push({ kind: 'error', name, readAt: timeOf(value.readAt), estimate: false })
+  // 读失败的原因：写文件的程序给的大白话，太长的截断
+  const errorOf = (value: any) => {
+    const text = typeof value?.error === 'string' ? value.error.trim() : ''
+    return text ? (text.length > 40 ? text.slice(0, 39) + '…' : text) : null
+  }
+  // 读失败、又没有上一次的数可显示：整格写「读不到」；有旧数的照常显示，原因放进 error
+  const failed = (name: string, value: any, hasNumbers: boolean) => {
+    if (typeof value?.error !== 'string' || hasNumbers) return false
+    items.push({ kind: 'error', name, readAt: timeOf(value.readAt), estimate: false, error: errorOf(value) })
     return true
   }
 
   // 排列顺序（12-17 用户：OpenAI 跟 Cursor 调位置；AG 两组调过又调回来，Gemini 在前）：OpenAI、AG Gemini、AG 第三方、Cursor
   const o = data?.openai
-  if (!failed('OpenAI', o) && isNum(o?.spentUsd)) {
+  if (!failed('OpenAI', o, isNum(o?.spentUsd)) && isNum(o?.spentUsd)) {
     items.push({
-      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), spent: o.spentUsd,
+      kind: 'openai', name: 'OpenAI', readAt: timeOf(o.readAt), estimate: isEst('openai', o.lagging === true), error: errorOf(o), spent: o.spentUsd,
       grant: isNum(o.grantUsd) && o.grantUsd > 0 ? o.grantUsd : null,
       start: dateOnly(o.periodStart, 0) ?? timeOf(o.periodStart),
       expires: dateOnly(o.grantExpires) ?? timeOf(o.grantExpires), lagging: o.lagging === true,
@@ -1756,7 +1763,7 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
   }
 
   const a = data?.antigravity
-  if (!failed('Antigravity', a) && Array.isArray(a?.buckets)) {
+  if (!failed('Antigravity', a, Array.isArray(a?.buckets)) && Array.isArray(a?.buckets)) {
     // 两种窗口在文件里不一定挨着，也不一定谁在前
     const groups = new Map<string, { used?: number; reset?: number | null; short?: number }>()
     for (const b of a.buckets) {
@@ -1777,16 +1784,16 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
       if (entry.used === undefined) continue
       const label = group === 'gemini' ? 'Gemini' : group === '3p' ? '第三方' : group
       items.push({
-        kind: 'antigravity', name: `Antigravity ${label}`, readAt: timeOf(a.readAt), estimate: isEst('antigravity'),
+        kind: 'antigravity', name: `Antigravity ${label}`, readAt: timeOf(a.readAt), estimate: isEst('antigravity'), error: errorOf(a),
         used: entry.used, reset: entry.reset ?? null, short: entry.short ?? null,
       })
     }
   }
 
   const c = data?.cursor
-  if (!failed('Cursor', c) && isNum(c?.usedPercent)) {
+  if (!failed('Cursor', c, isNum(c?.usedPercent)) && isNum(c?.usedPercent)) {
     items.push({
-      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), used: c.usedPercent, reset: timeOf(c.resetsAt),
+      kind: 'cursor', name: 'Cursor', readAt: timeOf(c.readAt), estimate: isEst('cursor'), error: errorOf(c), used: c.usedPercent, reset: timeOf(c.resetsAt),
       cents: numberOf(c.payAsYouGo?.usedCents), limit: numberOf(c.payAsYouGo?.limitCents),
       // 按量计费已关（mode 为 disabled）：不能把 $0.00 写成看着像开着没花钱
       payOff: c.payAsYouGo?.mode === 'disabled',
@@ -1795,9 +1802,58 @@ const externalItems = (data: any, est: any = null): ExternalItem[] => {
   return items
 }
 
+// 读数文件里整份取不到的原因（fetchError）
+const fetchErrorOf = (data: any) => {
+  const text = typeof data?.fetchError === 'string' ? data.fetchError.trim() : ''
+  return text ? (text.length > 60 ? text.slice(0, 59) + '…' : text) : null
+}
+
+// 面板开着时把外部读数取回来：命令写在 ~/.claude/usage-bar-external-refresh.json 的 argv 里（没有这个文件就不取）。
+// 不另挂定时器：借每分钟读一次文件的这一轮看要不要取——这个进程里头一次、文件里的 fetchedAt 超过 1 小时、
+// 或者某个窗口的重置时间已经过了（台式那边重置后会马上补读）。同一个进程 10 分钟内最多取一次；
+// 几个对话同时开着时，谁先取到，别的看到 fetchedAt 是新的就不取了。在后台跑，不卡界面。
+let exportTriedAt = 0
+let isExporting = false
+async function maybeExport($: EngineInterface, home: string, data: any, now: number) {
+  if (isExporting || paneMode === '' || paneMode === 'off') return
+  if (exportTriedAt > 0 && now - exportTriedAt < 10 * 60_000) return
+  const fetched = typeof data?.fetchedAt === 'string' ? Date.parse(data.fetchedAt) : NaN
+  const resets = [data?.cursor?.resetsAt, ...(Array.isArray(data?.antigravity?.buckets) ? data.antigravity.buckets.map((b: any) => b?.resetAt) : [])]
+    .map(v => (typeof v === 'string' ? Date.parse(v) : NaN))
+  const isResetPassed = resets.some(t => t <= now)
+  const age = isNum(fetched) ? now - fetched : Infinity
+  // 文件 10 分钟内刚取过（可能是别的对话取的）就不取
+  if (age <= 10 * 60_000 || !(isResetPassed || age > 60 * 60_000 || exportTriedAt === 0)) return
+  let argv: string[] | null = null
+  try {
+    const cmd = JSON.parse(await $.fs.read(home + '/usage-bar-external-refresh.json'))
+    if (Array.isArray(cmd?.argv) && cmd.argv.length > 0 && cmd.argv.every((a: unknown) => typeof a === 'string')) argv = cmd.argv
+  } catch {
+    argv = null
+  }
+  if (!argv) return
+  exportTriedAt = now
+  isExporting = true
+  void (async () => {
+    try {
+      await $.process.run(argv, { timeoutMs: 60_000 })
+    } catch {
+      // 取不到：脚本自己会在文件里写 fetchError；脚本起不来就等下一轮
+    } finally {
+      isExporting = false
+    }
+    try {
+      await refreshExternal($)
+    } catch {
+      // 下一轮再读
+    }
+  })()
+}
+
 async function refreshExternal($: EngineInterface) {
   let items: ExternalItem[] = []
   let est: any = null
+  let fetchError: string | null = null
   try {
     // 首轮刷新早于扫描，切换对话也可能换目录
     const root = locateTranscript(String((await $.session.info()).transcriptPath ?? ''))?.[2]
@@ -1809,12 +1865,22 @@ async function refreshExternal($: EngineInterface) {
       } catch {
         est = null
       }
-      items = externalItems(JSON.parse(await $.fs.read(home + '/usage-bar-external.json')), est)
+      let data: any = null
+      try {
+        data = JSON.parse(await $.fs.read(home + '/usage-bar-external.json'))
+      } catch {
+        data = null
+      }
+      await maybeExport($, home, data, await $.clock.now())
+      if (data === null) throw new Error('no external file')
+      items = externalItems(data, est)
+      fetchError = fetchErrorOf(data)
     }
   } catch {
     // 文件可能刚好在重写，先撤掉旧读数
   }
   if (JSON.stringify(items) !== JSON.stringify(await read($, externalA))) await update($, externalA, () => items)
+  if ((await read($, externalFetchA)) !== fetchError) await update($, externalFetchA, () => fetchError)
   const claudeEst = est?.['claude-limits'] === true
   if ((await read($, claudeEstA)) !== claudeEst) await update($, claudeEstA, () => claudeEst)
 }
@@ -2253,7 +2319,12 @@ const externalFacts = (item: ExternalItem, now: number) => {
     }
   } else if (item.kind !== 'error') {
     used = item.used
-    if (item.reset !== null) {
+    if (item.reset !== null && item.reset <= now) {
+      // 重置时间已经过了、新读数还没到：不写「↻ 0分钟」，写已重置（百分比还是重置前的）
+      color = limitColor(used)
+      notes.push([{ text: '已重置，等下次读数' }])
+      short.push([{ text: '已重置' }])
+    } else if (item.reset !== null) {
       const start = item.kind === 'cursor' ? previousMonth(item.reset) : item.reset - WEEK
       const pace = windowPace(used, start, item.reset, now)
       elapsed = pace.elapsed
@@ -2293,8 +2364,46 @@ const externalAge = (items: ExternalItem[], now: number) => {
   return oldest === null ? null : now - oldest
 }
 
+// 外部读数超过 2 小时没更新：网格下面写为什么旧（分流中心 12-19 要的，不再只写「1 天前」）。
+// 先看整份取不到的原因（fetchError），再看各家自己的读失败原因（error），都没有才写读数多旧。
+// 有原因、或者旧过一天的用 warning 色，其余暗色
+const EXTERNAL_STALE = 2 * 3600_000
+const shortFamily = (item: ExternalItem) => (item.kind === 'antigravity' || item.name === 'Antigravity' ? 'AG' : item.kind === 'cursor' ? 'Cursor' : item.kind === 'openai' ? 'OpenAI' : item.name)
+const externalNotes = (items: ExternalItem[], fetchError: string | null, now: number) => {
+  // 整格读不到的算旧；有数字但没写读数时间的不知道多旧，不算
+  const stale = items.filter(i => (i.readAt === null ? i.kind === 'error' : now - i.readAt > EXTERNAL_STALE))
+  if (stale.length === 0) return [] as { key: string; text: string; isWarn: boolean }[]
+  const age = externalAge(stale, now)
+  const isOld = age !== null && age > DAY
+  if (fetchError !== null) {
+    return [{ key: 'external-note-fetch', text: `外部工具${age === null ? '' : `读数 ${fmtAgo(age)}`}：${fetchError}`, isWarn: true }]
+  }
+  if (stale.length === items.length && stale.every(i => i.error === null)) {
+    return age === null ? [] : [{ key: 'external-note-all', text: `外部工具读数 ${fmtAgo(age)}`, isWarn: isOld }]
+  }
+  // 一家一行（AG 两组算一家）
+  const seen = new Set<string>()
+  const out: { key: string; text: string; isWarn: boolean }[] = []
+  for (const item of stale) {
+    const family = shortFamily(item)
+    if (seen.has(family)) continue
+    seen.add(family)
+    const ago = item.readAt === null ? null : now - item.readAt
+    const when = ago === null ? '' : `读数 ${fmtAgo(ago)}`
+    const text = item.error !== null ? `${family}${when ? ` ${when}` : ''}：${item.error}` : `${family} ${when || '读不到'}`
+    out.push({ key: `external-note-${family}`, text, isWarn: item.error !== null || (ago !== null && ago > DAY) })
+  }
+  return out
+}
+const externalNoteTexts = (Text: any, notes: { key: string; text: string; isWarn: boolean }[]) =>
+  notes.map(n => (
+    <Text key={n.key} size="footnote" color={n.isWarn ? 'warning' : undefined} dimColor={!n.isWarn}>
+      {n.text}
+    </Text>
+  ))
+
 // 终端（没有矢量图）的外部工具：标题行，每项名字 + 百分比、字符进度条、说明
-const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, body: number) => {
+const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, body: number, fetchError: string | null = null) => {
   const age = externalAge(items, now)
   const stale = age !== null && age > DAY
   const cellsOf = (s: string) => widthOf(s, true)
@@ -2347,6 +2456,7 @@ const externalPanel = (Box: any, Text: any, items: ExternalItem[], now: number, 
         )}
       </Box>
       {items.map(row)}
+      {externalNoteTexts(Text, externalNotes(items, fetchError, now))}
     </Box>
   )
 }
@@ -2994,8 +3104,8 @@ export const register: Register = on => {
     // 圆环里按模型的窗口（Fable）排在本周前面（12-17 用户：「调换下这个 Fable 和本周的位置」）；终端横条照旧本周在前
     const ringWeekly = [...weekly.filter(({ l }) => l.kind !== 'seven_day'), ...weekly.filter(({ l }) => l.kind === 'seven_day')]
     const rings = [...ringWeekly.map(({ l, pace }) => weeklyRing(l, pace, now, claudeEst)), ...external.map((item, i) => externalRing(item, i, now))]
-    const externalAge6 = externalAge(external, now)
-    const externalOld = externalAge6 !== null && externalAge6 > 6 * 3600_000 ? externalAge6 : null
+    const externalFetchError = await read($, externalFetchA)
+    const externalNoteList = externalNotes(external, externalFetchError, now)
     // 面板正文有多少格宽；窄面板大约 30 格。卡片内部要扣掉边框和内边距 4 格
     const body = Math.max(20, e.props.bodyColumns ?? 30)
     const cells = Math.max(12, Math.min(60, body - 4))
@@ -3061,11 +3171,7 @@ export const register: Register = on => {
         {Svg && rings.length > 0 ? (
           <Box key="rings" flexDirection="column" gap="sm">
             {ringGrid(Box, Text, Svg, rings, body)}
-            {externalOld !== null ? (
-              <Text size="footnote" color={externalOld > DAY ? 'warning' : undefined} dimColor={externalOld <= DAY}>
-                外部工具读数 {fmtAgo(externalOld)}
-              </Text>
-            ) : null}
+            {externalNoteTexts(Text, externalNoteList)}
           </Box>
         ) : null}
         {Svg && rings.length > 0 ? rule('rule-rings') : null}
@@ -3135,7 +3241,7 @@ export const register: Register = on => {
         ) : null}
         {!Svg && weekly.length > 0 ? rule('rule-pace') : null}
 
-        {!Svg && external.length > 0 ? externalPanel(Box, Text, external, now, body) : null}
+        {!Svg && external.length > 0 ? externalPanel(Box, Text, external, now, body, externalFetchError) : null}
         {!Svg && external.length > 0 ? rule('rule-external') : null}
 
         {/* 控制区：四个范围、排序、分组排在一行。桌面端的按钮自带内边距，用小一号的字才放得下；
